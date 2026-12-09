@@ -11,7 +11,7 @@ from utils.general import colorstr
 
 def check_anchor_order(m):
     # Check anchor order against stride order for YOLO Detect() module m, and correct if necessary
-    a = m.anchor_grid.prod(-1).view(-1)  # anchor area
+    a = (m.anchor_grid[..., 0] * m.anchor_grid[..., 1]).view(-1)  # anchor area (no .prod: see wh_prod())
     da = a[-1] - a[0]  # delta a
     ds = m.stride[-1] - m.stride[0]  # delta s
     if da.sign() != ds.sign():  # same order
