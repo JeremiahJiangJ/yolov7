@@ -71,3 +71,31 @@ def test_train_plain_p2_wiou_slide_is_reproducible(data):
             for i in range(2)]
     a, b = [(r / 'results.txt').read_text() for r in runs]
     assert a == b  # same seed, same CPU: identical losses and metrics
+
+
+def test_curated_pretrain_then_transfer_head_finetune(data, curated):
+    """Pretraining on a curated source (nc 6, only class 0 present) with a weight-0 camera source whose val is only
+    reported, test.py on the curated val, then a 1-class fine-tune from it with --transfer-head --class-map."""
+    root, paths = data
+    a = str(root / 'camA' / 'images')
+    pre = {'nc': 6, 'names': ['vehicle', 'b', 'c', 'd', 'e', 'f'], 'resize': 'native', 'epoch_size': 12,
+           'train_sources': [{'name': 'open', 'type': 'curated', 'root': curated, 'variant': 'dedup',
+                              'modality': 'rgb', 'weight': 100, 'target': True, 'simulated': True,
+                              'val': {'max_samples': 3}},
+                             {'name': 'camA', 'path': a, 'val': a, 'weight': 0}]}
+    p = root / 'pre.yaml'
+    p.write_text(yaml.safe_dump(pre))
+    run, log = train(root, p, 'pre')
+    assert 'curated: 11 samples' in log
+    assert 'camA' in (run / 'source_results.txt').read_text()  # weight 0: never sampled, val still reported
+    r = subprocess.run([sys.executable, 'test.py', '--weights', str(run / 'weights' / 'last.pt'), '--data', str(p),
+                        '--img-size', '160', '--batch-size', '4', '--device', 'cpu', '--task', 'val', '--source',
+                        'open', '--project', str(root / 'runs'), '--name', 'test_open', '--exist-ok'],
+                       capture_output=True, text=True, cwd=ROOT, timeout=600)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    ft = {'nc': 1, 'names': ['o'], 'train': a, 'val': a}
+    f = root / 'ft.yaml'
+    f.write_text(yaml.safe_dump(ft))
+    cmd_weights = ['--weights', str(run / 'weights' / 'last.pt')]
+    _, log = train(root, f, 'ft', *cmd_weights, '--transfer-head', '--class-map', 'vehicle=o', epochs=1)
+    assert 'classes copied: vehicle -> o' in log

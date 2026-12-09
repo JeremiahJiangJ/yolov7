@@ -70,6 +70,7 @@ class Source:
     label_folder: Optional[str] = None  # None: --label-folder-name
     cache_path: Optional[str] = None  # train labels cache file or dir; None: next to the labels
     val_cache_path: Optional[str] = None
+    curated: object = None  # type: curated sources: the train selection (utils.curated.CuratedSpec); val is one too
 
 
 def _normalize(w, what):
@@ -125,7 +126,9 @@ class MixedConfig:
     reads them (check_dataset, W&B)."""
     KEYS = {'name', 'path', 'weight', 'target', 'val', 'resize', 'fg_crop_prob', 'mosaic_max_cells',
             'repeat_factor_threshold', 'px_inversion_prob', 'inversion_border', 'to_gray', 'cache_images',
-            'label_folder', 'cache_path', 'val_cache_path', 'simulated'}  # simulated: tools/propose_weights.py only
+            'label_folder', 'cache_path', 'val_cache_path',
+            'simulated', 'share', 'share_final'}  # tools/propose_weights.py only
+    # type: curated sources (utils/curated.py) take root: and selection keys instead of path: / label_folder:
 
     def __init__(self, data_dict, label_folder_name=DEFAULT_LABEL_FOLDER):
         srcs = data_dict['train_sources']
@@ -143,14 +146,23 @@ class MixedConfig:
         default_label_folder = data_dict.get('label_folder') or label_folder_name
         self.sources = []
         for i, s in enumerate(srcs):
-            unknown = set(s) - self.KEYS
-            assert not unknown, f'train_sources[{i}]: unknown keys {sorted(unknown)}, expected {sorted(self.KEYS)}'
-            assert 'path' in s, f'train_sources[{i}] needs a path'
+            name = str(s.get('name', f'source{i}'))
+            curated = val = None
+            if s.get('type') is not None:
+                assert s['type'] == 'curated', f"train_sources[{i}]: type must be 'curated' (or absent), got {s['type']!r}"
+                from utils.curated import parse_source
+                curated, val = parse_source(s, name)
+                path = curated.root
+            else:
+                unknown = set(s) - self.KEYS
+                assert not unknown, f'train_sources[{i}]: unknown keys {sorted(unknown)}, expected {sorted(self.KEYS)}'
+                assert 'path' in s, f'train_sources[{i}] needs a path'
+                path, val = s['path'], s.get('val')
             if self.sampling == 'weighted':
                 assert 'weight' in s, f"train_sources[{i}] needs a weight (or use sampling: proportional)"
             self.sources.append(Source(
-                name=str(s.get('name', f'source{i}')), path=s['path'], weight=float(s.get('weight', 1)),
-                target=bool(s.get('target', False)), val=s.get('val'),
+                name=name, path=path, weight=float(s.get('weight', 1)), curated=curated,
+                target=bool(s.get('target', False)), val=val,
                 resize=parse_resize(s.get('resize', default_resize)),
                 fg_crop_prob=float(s.get('fg_crop_prob', default_fg)),
                 mosaic_max_cells=int(s.get('mosaic_max_cells', default_cells)),
@@ -190,7 +202,9 @@ class MixedConfig:
                 assert self.epoch_size in self.names + ['total'], \
                     f"epoch_size must be 'target', 'total', a source name or an int, got {self.epoch_size!r}"
 
-        data_dict['train'], data_dict['val'] = self.target.path, self.target.val
+        # (a curated target: its root folder, for code that only checks that the paths exist)
+        data_dict['train'] = self.target.path
+        data_dict['val'] = self.target.path if self.target.curated is not None else self.target.val
 
     @property
     def target(self):
@@ -490,6 +504,41 @@ class MixedSourceSampler(Sampler):
 # ----------------------------------------------------------------------------------------------------------------------
 # Loaders
 # ----------------------------------------------------------------------------------------------------------------------
+def source_dataset(src, kind, img_size, batch_size=16, prefix='', **kwargs):
+    """The LoadImagesAndLabels of a source's train (kind 'train') or val ('val') set: image folders / lists, or a
+    curated selection (utils.curated.CuratedImagesAndLabels). kwargs: LoadImagesAndLabels options."""
+    from utils.curated import is_curated
+    spec = src.curated if kind == 'train' else src.val  # (a curated source's val may be a plain top-level val:)
+    if (kind == 'train' and src.curated is not None) or (kind == 'val' and is_curated(spec)):
+        from utils.curated import CuratedImagesAndLabels
+        return CuratedImagesAndLabels(spec, img_size, batch_size, prefix=prefix, **kwargs)
+    return LoadImagesAndLabels(spec if kind == 'val' else src.path, img_size, batch_size, prefix=prefix,
+                               label_folder_name=src.label_folder, **kwargs)
+
+
+def source_images(src):
+    """A source's training frames without building its dataset: image files (list_images()), or for a curated source
+    its selected samples (utils.curated.CuratedFiles, with .shapes and .classes)."""
+    if src.curated is not None:
+        from utils.curated import select, CuratedFiles
+        return CuratedFiles(select(src.curated))
+    return list_images(src.path)
+
+
+def frame_classes(src, files):
+    """Per frame of source_images(src), its label classes (label files, or the curated selection)."""
+    if hasattr(files, 'classes'):
+        return files.classes
+    from utils.datasets import img2label_paths
+    out = []
+    for lb in img2label_paths(files, src.label_folder):
+        try:
+            out.append([int(float(x.split()[0])) for x in Path(lb).read_text().splitlines() if x.strip()])
+        except OSError:
+            out.append([])
+    return out
+
+
 def create_mixed_dataloader(cfg, imgsz, batch_size, stride, opt, hyp=None, cache=False, rank=-1, world_size=1,
                             workers=8, quad=False, prefix='', start_epoch=0, seed=0, epochs=300):
     """Training loader for a MixedConfig (replaces create_dataloader() for training)."""
@@ -497,13 +546,12 @@ def create_mixed_dataloader(cfg, imgsz, batch_size, stride, opt, hyp=None, cache
     for k, src in enumerate(cfg.sources):
         cache_images = src.cache_images if src.cache_images is not None else (cache if k == cfg.target_idx else False)
         with torch_distributed_zero_first(rank):
-            datasets.append(LoadImagesAndLabels(src.path, imgsz, batch_size, augment=True, hyp=hyp, rect=False,
-                                                cache_images=cache_images, single_cls=opt.single_cls,
-                                                stride=int(stride), prefix=f'{prefix}[{src.name}] ',
-                                                cache_path=src.cache_path or source_cache_path(
-                                                    getattr(opt, 'train_cache_path', None), src.name, 'train'),
-                                                label_folder_name=src.label_folder,
-                                                resize=src.resize, fg_crop_prob=src.fg_crop_prob,
+            datasets.append(source_dataset(src, 'train', imgsz, batch_size, augment=True, hyp=hyp, rect=False,
+                                           cache_images=cache_images, single_cls=opt.single_cls,
+                                           stride=int(stride), prefix=f'{prefix}[{src.name}] ',
+                                           cache_path=src.cache_path or source_cache_path(
+                                               getattr(opt, 'train_cache_path', None), src.name, 'train'),
+                                           resize=src.resize, fg_crop_prob=src.fg_crop_prob,
                                                 mosaic_max_cells=src.mosaic_max_cells,
                                                 invert_prob=src.px_inversion_prob,
                                                 invert_border=src.inversion_border,
@@ -604,6 +652,11 @@ def header_frames_per_sample(cfg, files, hyp, img_size):
     from utils.datasets import expected_images_per_sample
     ips = []
     for src, f in zip(cfg.sources, files):
+        if hasattr(f, 'shapes'):  # curated: window sizes are known
+            wh = np.median(f.shapes, 0) if len(f.shapes) else np.array([img_size, img_size])
+            scale = 1.0 if src.resize in ('fit', 'native') else src.resize
+            ips.append(expected_images_per_sample(hyp, src.resize, img_size, wh * scale, src.mosaic_max_cells))
+            continue
         wh = []
         for x in f[:20]:
             try:
@@ -624,10 +677,9 @@ def measure_datasets(cfg, hyp, img_size):
     deleted on exit)."""
     from utils.datasets import LoadImagesAndLabels, delete_label_caches_at_exit
     delete_label_caches_at_exit()
-    datasets = [LoadImagesAndLabels(src.path, img_size, 16, augment=True, hyp=hyp, prefix=f'[{src.name}] ',
-                                    label_folder_name=src.label_folder, resize=src.resize,
-                                    fg_crop_prob=src.fg_crop_prob, mosaic_max_cells=src.mosaic_max_cells,
-                                    cache_path=src.cache_path)
+    datasets = [source_dataset(src, 'train', img_size, 16, augment=True, hyp=hyp, prefix=f'[{src.name}] ',
+                               resize=src.resize, fg_crop_prob=src.fg_crop_prob,
+                               mosaic_max_cells=src.mosaic_max_cells, cache_path=src.cache_path)
                 for src in cfg.sources]
     for d, src in zip(datasets, cfg.sources):  # partners by repeat factor, as in training
         if src.repeat_factor_threshold > 0:
@@ -639,21 +691,15 @@ def measure_datasets(cfg, hyp, img_size):
 def train_class_frames(data_dict, label_folder_name=DEFAULT_LABEL_FOLDER):
     """Training frames containing each class, read from the label files of a data yaml dict's training data
     (train: or train_sources:; each source's label folder)."""
-    from utils.datasets import img2label_paths
     from utils.metrics import class_frames
     if is_mixed(data_dict):
         cfg = MixedConfig(dict(data_dict), label_folder_name)
-        parts = [(src.path, src.label_folder) for src in cfg.sources]
+        srcs = cfg.sources
     else:
-        parts = [(data_dict['train'], label_folder_name)]
+        srcs = [Source(name='train', path=data_dict['train'], weight=1, label_folder=label_folder_name)]
     labels = []
-    for path, folder in parts:
-        for lb in img2label_paths(list_images(path), folder):
-            try:
-                classes = [float(x.split()[0]) for x in Path(lb).read_text().splitlines() if x.strip()]
-            except OSError:
-                classes = []
-            labels.append(np.array(classes).reshape(-1, 1))
+    for src in srcs:
+        labels += [np.array(c, dtype=float).reshape(-1, 1) for c in frame_classes(src, source_images(src))]
     return class_frames(labels, int(data_dict['nc']))
 
 
@@ -676,6 +722,14 @@ def list_images(path):
 def create_val_dataloader(src, imgsz, batch_size, stride, opt, hyp=None, cache=False, world_size=1, workers=8,
                           prefix='', invert=False):
     # Validation loader of one source, at its own resize mode (native sources: full frames, padded to the stride)
+    from utils.curated import is_curated
+    if is_curated(src.val):
+        from utils.datasets import build_dataloader
+        dataset = source_dataset(src, 'val', imgsz, batch_size, hyp=hyp, rect=True, cache_images=cache,
+                                 single_cls=opt.single_cls, stride=int(stride), pad=0.5, prefix=prefix,
+                                 resize=src.resize, invert_border=src.inversion_border, invert_all=invert,
+                                 gray_prob=src.to_gray)
+        return build_dataloader(dataset, batch_size, rank=-1, world_size=world_size, workers=workers)
     return create_dataloader(src.val, imgsz, batch_size, stride, opt, hyp=hyp, cache=cache, rect=True, rank=-1,
                              world_size=world_size, workers=workers, pad=0.5, prefix=prefix,
                              cache_path=src.val_cache_path or source_cache_path(getattr(opt, 'test_cache_path', None),
@@ -705,22 +759,11 @@ if __name__ == '__main__':
         cfg = MixedConfig(yaml.safe_load(f))
     with open(opt.hyp) as f:
         hyp = yaml.safe_load(f)
-    files = [list_images(src.path) for src in cfg.sources]
+    files = [source_images(src) for src in cfg.sources]
     sizes = [len(f) for f in files]
     ips = header_frames_per_sample(cfg, files, hyp, opt.img_size)
-    repeat = []  # repeat factors from the label files
-    for src, f in zip(cfg.sources, files):
-        if src.repeat_factor_threshold <= 0:
-            repeat.append(None)
-            continue
-        from utils.datasets import img2label_paths
-        classes = []
-        for lb in img2label_paths(f, src.label_folder):
-            try:
-                classes.append([int(float(x.split()[0])) for x in Path(lb).read_text().splitlines() if x.strip()])
-            except OSError:
-                classes.append([])
-        repeat.append(repeat_factors(classes, src.repeat_factor_threshold))
+    repeat = [repeat_factors(frame_classes(src, f), src.repeat_factor_threshold)  # from the labels
+              if src.repeat_factor_threshold > 0 else None for src, f in zip(cfg.sources, files)]
     stream = [n if r is None else int(round(r.sum())) for n, r in zip(sizes, repeat)]
     schedule = cfg.schedule(stream, opt.epochs)
     sampler = MixedSourceSampler(sizes, np.cumsum([0] + sizes[:-1]).tolist(), cfg.names, schedule,

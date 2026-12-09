@@ -37,6 +37,7 @@ from utils.google_utils import attempt_download
 from utils.metrics import area_fitness, area_bins, class_frames, DEFAULT_FITNESS_WEIGHTS
 from utils.loss import ComputeLoss, ComputeLossOTA
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
+from utils.transfer import class_map, head_prefix, transfer_head
 from utils.torch_utils import ModelEMA, select_device, intersect_dicts, torch_distributed_zero_first, is_parallel, \
     torch_load, set_deterministic_algorithms
 from utils.wandb_logging.wandb_utils import WandbLogger, check_wandb_resume
@@ -103,10 +104,23 @@ def train(hyp, opt, device, tb_writer=None):
         ckpt = torch_load(weights, map_location=device)  # load checkpoint
         model = Model(opt.cfg or ckpt['model'].yaml, ch=3, nc=nc, anchors=hyp.get('anchors')).to(device)  # create
         exclude = ['anchor'] if (opt.cfg or hyp.get('anchors')) and not opt.resume else []  # exclude keys
+        transfer = opt.transfer_head and not opt.resume
+        if transfer:  # the detection layer is copied below, class by class
+            exclude.append(head_prefix(model))
         state_dict = ckpt['model'].float().state_dict()  # to FP32
         state_dict = intersect_dicts(state_dict, model.state_dict(), exclude=exclude)  # intersect
         model.load_state_dict(state_dict, strict=False)  # load
         logger.info('Transferred %g/%g items from %s' % (len(state_dict), len(model.state_dict()), weights))  # report
+        old_names = list(getattr(ckpt['model'], 'names', []))
+        if transfer:
+            model.names = names
+            cmap = class_map(old_names or [str(i) for i in range(ckpt['model'].model[-1].nc)], list(names),
+                             opt.class_map)
+            logger.info(transfer_head(model, ckpt['model'].float(), cmap, copy_anchors='anchor' not in exclude))
+        elif not opt.resume and old_names and old_names != list(names):
+            logger.warning(f'WARNING: the checkpoint classes {old_names} differ from the data yaml names {list(names)}: '
+                           f'its head is ' + ('loaded by class index' if len(old_names) == nc else 'not loaded') +
+                           '. --transfer-head copies box / objectness and maps classes by name (--class-map OLD=NEW)')
     else:
         model = Model(opt.cfg, ch=3, nc=nc, anchors=hyp.get('anchors')).to(device)  # create
     with torch_distributed_zero_first(rank):
@@ -711,6 +725,12 @@ def train(hyp, opt, device, tb_writer=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--weights', type=str, default='yolo7.pt', help='initial weights path')
+    parser.add_argument('--transfer-head', action='store_true',
+                        help='--weights with other classes: copy the head\'s box / objectness outputs and the classes '
+                             'with the same name (or --class-map) into the new head; other classes start fresh')
+    parser.add_argument('--class-map', nargs='+', default=None, metavar='OLD=NEW',
+                        help='--transfer-head: checkpoint class -> data yaml class (names or indices), in addition to '
+                             'identical names, e.g. --class-map vehicle=car')
     parser.add_argument('--cfg', type=str, default='', help='model.yaml path')
     parser.add_argument('--data', type=str, default='data/coco.yaml', help='data.yaml path')
     parser.add_argument('--hyp', type=str, default='data/hyp.scratch.p5.yaml', help='hyperparameters path')
@@ -780,6 +800,8 @@ if __name__ == '__main__':
     parser.add_argument('--label-folder-name', type=str, default=DEFAULT_LABEL_FOLDER,
                         help="labels folder name, i.e. /dir/images/x.jpg -> /dir/<label-folder-name>/x.txt")
     opt = parser.parse_args()
+    if opt.class_map and not opt.transfer_head:
+        parser.error('--class-map needs --transfer-head')
     if opt.fitness_area_weights is not None:
         assert opt.area_int, '--fitness-area-weights needs --area-int'
         assert len(opt.fitness_area_weights) == len(area_bins(opt.area_int)), \

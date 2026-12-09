@@ -116,3 +116,79 @@ def test_balance_by_frames_hits_the_requested_shares(sources, tmp_path):
     assert abs(loaded[2] - 0.15) < 0.01, loaded
     sq = np.sqrt([SOURCES['A'][2], SOURCES['B'][2]])  # real sources: square root of their frame counts
     assert np.allclose(loaded[:2] / loaded[:2].sum(), sq / sq.sum(), atol=0.01)
+
+
+@pytest.fixture
+def share_yaml(tmp_path):
+    def make(**shares):
+        p = tmp_path / 'share.yaml'
+        p.write_text(yaml.safe_dump({'nc': 1, 'names': ['o'], 'train_sources': [
+            {'name': n, 'path': '/x', **({'val': '/x'} if n == 'camA' else {}),
+             **({'simulated': True} if n in ('sim', 'open') else {}), **shares.get(n, {})}
+            for n in ('camA', 'camB', 'sim', 'open')]}))
+        return p
+    return make
+
+
+SHARE_FRAMES = ['--balance-by', 'samples', '--frames', 'camA=5000', 'camB=20000', 'sim=30000', 'open=900000']
+
+
+def test_own_share_is_fixed_and_the_rest_follows_sim_share(share_yaml):
+    w = weights(snippet(propose(share_yaml(open={'share': 0.3}), '--purpose', 'generalist', '--target', 'camA',
+                                '--sim-share', '0.1', *SHARE_FRAMES).stdout))
+    assert w['open'] == 30 and w['sim'] == 10  # open: its own share; sim: --sim-share
+    assert w['camA'] + w['camB'] == 60 and abs(w['camB'] / w['camA'] - 2) < 0.01  # square root of 20000 / 5000
+    # without other simulated sources --sim-share has nothing to apply to
+    r = propose(share_yaml(open={'share': 0.3}, sim={'share': 0.1}), '--purpose', 'generalist', '--target', 'camA',
+                '--sim-share', '0.1', *SHARE_FRAMES, check=False)
+    assert r.returncode != 0 and 'every simulated source has its own share' in r.stdout + r.stderr
+
+
+def test_share_final_fades_one_source(share_yaml):
+    snip = snippet(propose(share_yaml(open={'share': 0.3, 'share_final': 0.1}), '--purpose', 'generalist',
+                           '--target', 'camA', '--sim-share', '0.1', *SHARE_FRAMES).stdout)
+    final = snip['weight_schedule']['points'][0]['weights']
+    assert weights(snip)['open'] == 30 and final['open'] == 10 and final['sim'] == 10  # sim: no --sim-final, kept
+    assert abs(sum(final.values()) - 100) < 1e-6
+    snip = snippet(propose(share_yaml(open={'share': 0.3}), '--purpose', 'generalist', '--target', 'camA',
+                           '--sim-share', '0.1', '--sim-final', '0.05', *SHARE_FRAMES).stdout)
+    final = snip['weight_schedule']['points'][0]['weights']
+    assert final['open'] == 30 and final['sim'] == 5  # --sim-final fades only the sources without share:
+
+
+def test_own_share_in_finetune_and_specialist(share_yaml):
+    ft = weights(snippet(propose(share_yaml(open={'share': 0.05}), '--purpose', 'finetune', '--target', 'camA',
+                                 *SHARE_FRAMES).stdout))
+    assert ft['open'] == 5 and ft['sim'] == 4 and ft['camA'] == 80
+    sp = snippet(propose(share_yaml(open={'share': 0.2, 'share_final': 0.05}), '--purpose', 'specialist',
+                         '--target', 'camA', *SHARE_FRAMES).stdout)
+    assert weights(sp)['open'] == 20 and sp['weight_schedule']['points'][0]['weights']['open'] == 5
+
+
+@pytest.mark.parametrize('shares, message', [
+    ({'camB': {'share': 0.2}}, 'is for simulated sources'),
+    ({'open': {'share': 0.6}, 'sim': {'share': 0.5}}, 'must leave room for the real sources'),
+    ({'open': {'share_final': 0.1}}, 'needs share:'),
+    ({'open': {'share': 1.5}}, 'must be in [0, 1)'),
+])
+def test_share_errors(share_yaml, shares, message):
+    r = propose(share_yaml(**shares), '--purpose', 'generalist', '--target', 'camA', *SHARE_FRAMES, check=False)
+    assert r.returncode != 0 and message in r.stdout + r.stderr
+
+
+def test_curated_source_counts_and_fingerprints(sources, curated, tmp_path):
+    data = {'nc': 1, 'names': ['o'], 'resize': 'native', 'train_sources': [
+        {'name': 'A', 'path': sources['A'], 'val': sources['A']},
+        {'name': 'open', 'type': 'curated', 'root': curated, 'variant': 'bal50', 'modality': 'rgb',
+         'simulated': True, 'share': 0.3, 'val': {'max_samples': 3}}]}
+    p, out = tmp_path / 'd.yaml', tmp_path / 'out.yaml'
+    p.write_text(yaml.safe_dump(data))
+    r = propose(p, '--purpose', 'generalist', '--epochs', '10', '--balance-by', 'samples', '--out', str(out))
+    assert 'open: 8 samples (bal50 train' in r.stdout
+    written = yaml.safe_load(out.read_text())
+    src = written['train_sources'][1]
+    assert src['weight'] == 30 and src['fingerprint'].startswith('8:') and src['val']['fingerprint'].startswith('3:')
+    cfg = MixedConfig(written)  # training accepts it, and checks the fingerprints when it selects
+    from utils.curated import select
+    assert select(cfg.sources[1].curated).fingerprint == src['fingerprint']
+    assert select(cfg.sources[1].val).fingerprint == src['val']['fingerprint']

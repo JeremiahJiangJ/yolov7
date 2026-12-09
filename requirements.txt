@@ -19,6 +19,7 @@ tensorboard>=2.4.1
 
 # Plotting ------------------------------------
 pandas>=1.1.4
+pyarrow  # curated sources (type: curated in a data yaml) only
 seaborn>=0.11.0
 
 # Export --------------------------------------

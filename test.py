@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,8 @@ from tqdm import tqdm
 
 from models.experimental import attempt_load
 from utils.datasets import create_dataloader, parse_resize, delete_label_caches_at_exit, DEFAULT_LABEL_FOLDER
-from utils.mixed_data import MixedConfig, is_mixed, train_class_frames
+from utils.curated import is_curated
+from utils.mixed_data import MixedConfig, is_mixed, train_class_frames, create_val_dataloader
 from utils.general import coco80_to_coco91_class, check_dataset, check_file, check_img_size, check_requirements, \
     box_iou, non_max_suppression, scale_coords, xyxy2xywh, xywh2xyxy, set_logging, increment_path, colorstr
 from utils.metrics import ap_per_class, ap_per_area, ap_per_group, ConfusionMatrix
@@ -103,11 +105,15 @@ def test(data,
             assert border is not None, '--invert needs inversion_border in the data yaml (0s if there is no border)'
             prefix = prefix.replace(':', ' (inverted):')
         resize = parse_resize(opt.resize or resize)
-        dataloader = create_dataloader(path, imgsz, batch_size, gs, opt, pad=0.5, rect=True,
-                                       prefix=colorstr(prefix), cache_path=opt.test_cache_path,
-                                       label_folder_name=label_folder, resize=resize,
-                                       invert_border=border, invert_all=opt.invert,
-                                       gray_prob=gray)[0]  # gray if to_gray is 1
+        if mixed and is_curated(src.val):  # curated val selection (utils/curated.py)
+            dataloader = create_val_dataloader(dataclasses.replace(src, resize=resize), imgsz, batch_size, gs, opt,
+                                               prefix=colorstr(prefix), invert=opt.invert)
+        else:
+            dataloader = create_dataloader(path, imgsz, batch_size, gs, opt, pad=0.5, rect=True,
+                                           prefix=colorstr(prefix), cache_path=opt.test_cache_path,
+                                           label_folder_name=label_folder, resize=resize,
+                                           invert_border=border, invert_all=opt.invert,
+                                           gray_prob=gray)[0]  # gray if to_gray is 1
 
     if v5_metric:
         print("Testing with YOLOv5 AP metric...")

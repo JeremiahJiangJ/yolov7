@@ -512,6 +512,75 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         self.path = path        
         #self.albumentations = Albumentations() if augment else None
 
+        self.read_labels(path, prefix, cache_path, label_folder_name)
+        if single_cls:
+            for x in self.labels:
+                x[:, 0] = 0
+
+        n = len(self.shapes)  # number of images
+        bi = np.floor(np.arange(n) / batch_size).astype(int)  # batch index
+        nb = bi[-1] + 1  # number of batches
+        self.batch = bi  # batch index of image
+        self.n = n
+        self.indices = range(n)
+
+        # Rectangular Training
+        if self.rect:
+            # Sort by aspect ratio
+            s = self.shapes  # wh
+            ar = s[:, 1] / s[:, 0]  # aspect ratio
+            irect = ar.argsort()
+            self.img_files = [self.img_files[i] for i in irect]
+            self.label_files = [self.label_files[i] for i in irect]
+            self.labels = [self.labels[i] for i in irect]
+            self.shapes = s[irect]  # wh
+            ar = ar[irect]
+
+            # Set training image shapes
+            if self.resize == 'fit':
+                shapes = [[1, 1]] * nb
+                for i in range(nb):
+                    ari = ar[bi == i]
+                    mini, maxi = ari.min(), ari.max()
+                    if maxi < 1:
+                        shapes[i] = [maxi, 1]
+                    elif mini > 1:
+                        shapes[i] = [1, 1 / mini]
+
+                self.batch_shapes = np.ceil(np.array(shapes) * img_size / stride + pad).astype(int) * stride
+            else:  # no resizing: pad each batch to its largest image, rounded up to the stride (pad is not used, so
+                # e.g. 1280x720 frames give 1280x736, the same input detect.py builds at --img-size 1280)
+                hw = (self.shapes * self.scale).astype(int)[:, ::-1]
+                self.batch_shapes = np.array([np.ceil(hw[bi == i].max(0) / stride) for i in range(nb)]).astype(int) * stride
+
+        # Cache images into memory for faster training (WARNING: large datasets may exceed system RAM)
+        self.imgs = [None] * n
+        if cache_images:
+            if cache_images == 'disk':
+                assert type(self).read_image is LoadImagesAndLabels.read_image, \
+                    "cache_images 'disk' needs one image file per item"
+                self.im_cache_dir = Path(Path(self.img_files[0]).parent.as_posix() + '_npy')
+                self.img_npy = [self.im_cache_dir / Path(f).with_suffix('.npy').name for f in self.img_files]
+                self.im_cache_dir.mkdir(parents=True, exist_ok=True)
+            gb = 0  # Gigabytes of cached images
+            self.img_hw0, self.img_hw = [None] * n, [None] * n
+            results = ThreadPool(8).imap(lambda x: _load_image(*x), zip(repeat(self), range(n)))  # not inverted
+            pbar = tqdm(enumerate(results), total=n)
+            for i, x in pbar:
+                if cache_images == 'disk':
+                    if not self.img_npy[i].exists():
+                        np.save(self.img_npy[i].as_posix(), x[0])
+                    gb += self.img_npy[i].stat().st_size
+                else:
+                    self.imgs[i], self.img_hw0[i], self.img_hw[i] = x
+                    gb += self.imgs[i].nbytes
+                pbar.desc = f'{prefix}Caching images ({gb / 1E9:.1f}GB)'
+            pbar.close()
+            self.stats.zero_()  # caching is not training use
+
+    def read_labels(self, path, prefix='', cache_path=None, label_folder_name=DEFAULT_LABEL_FOLDER):
+        """Sets img_files, label_files, labels (n x 5 normalised cls xywh), shapes (wh), segments and cache_file.
+        Subclasses with other label sources override this (e.g. utils.curated.CuratedImagesAndLabels)."""
         try:
             f = []  # image files
             for p in path if isinstance(path, list) else [path]:
@@ -586,68 +655,13 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         self.shapes = np.array(shapes, dtype=np.float64)
         self.img_files = list(cache.keys())  # update
         self.label_files = img2label_paths(cache.keys(), label_folder_name)  # update
-        if single_cls:
-            for x in self.labels:
-                x[:, 0] = 0
 
-        n = len(shapes)  # number of images
-        bi = np.floor(np.arange(n) / batch_size).astype(int)  # batch index
-        nb = bi[-1] + 1  # number of batches
-        self.batch = bi  # batch index of image
-        self.n = n
-        self.indices = range(n)
-
-        # Rectangular Training
-        if self.rect:
-            # Sort by aspect ratio
-            s = self.shapes  # wh
-            ar = s[:, 1] / s[:, 0]  # aspect ratio
-            irect = ar.argsort()
-            self.img_files = [self.img_files[i] for i in irect]
-            self.label_files = [self.label_files[i] for i in irect]
-            self.labels = [self.labels[i] for i in irect]
-            self.shapes = s[irect]  # wh
-            ar = ar[irect]
-
-            # Set training image shapes
-            if self.resize == 'fit':
-                shapes = [[1, 1]] * nb
-                for i in range(nb):
-                    ari = ar[bi == i]
-                    mini, maxi = ari.min(), ari.max()
-                    if maxi < 1:
-                        shapes[i] = [maxi, 1]
-                    elif mini > 1:
-                        shapes[i] = [1, 1 / mini]
-
-                self.batch_shapes = np.ceil(np.array(shapes) * img_size / stride + pad).astype(int) * stride
-            else:  # no resizing: pad each batch to its largest image, rounded up to the stride (pad is not used, so
-                # e.g. 1280x720 frames give 1280x736, the same input detect.py builds at --img-size 1280)
-                hw = (self.shapes * self.scale).astype(int)[:, ::-1]
-                self.batch_shapes = np.array([np.ceil(hw[bi == i].max(0) / stride) for i in range(nb)]).astype(int) * stride
-
-        # Cache images into memory for faster training (WARNING: large datasets may exceed system RAM)
-        self.imgs = [None] * n
-        if cache_images:
-            if cache_images == 'disk':
-                self.im_cache_dir = Path(Path(self.img_files[0]).parent.as_posix() + '_npy')
-                self.img_npy = [self.im_cache_dir / Path(f).with_suffix('.npy').name for f in self.img_files]
-                self.im_cache_dir.mkdir(parents=True, exist_ok=True)
-            gb = 0  # Gigabytes of cached images
-            self.img_hw0, self.img_hw = [None] * n, [None] * n
-            results = ThreadPool(8).imap(lambda x: _load_image(*x), zip(repeat(self), range(n)))  # not inverted
-            pbar = tqdm(enumerate(results), total=n)
-            for i, x in pbar:
-                if cache_images == 'disk':
-                    if not self.img_npy[i].exists():
-                        np.save(self.img_npy[i].as_posix(), x[0])
-                    gb += self.img_npy[i].stat().st_size
-                else:
-                    self.imgs[i], self.img_hw0[i], self.img_hw[i] = x
-                    gb += self.imgs[i].nbytes
-                pbar.desc = f'{prefix}Caching images ({gb / 1E9:.1f}GB)'
-            pbar.close()
-            self.stats.zero_()  # caching is not training use
+    def read_image(self, index):
+        # BGR image of item `index`, unresized (subclasses may crop a window out of a larger file)
+        path = self.img_files[index]
+        img = cv2.imread(path)  # BGR
+        assert img is not None, 'Image Not Found ' + path
+        return img
 
     def expected_images(self):
         # see expected_images_per_sample(); frames at their median size as loaded
@@ -945,9 +959,7 @@ def parse_inversion(prob, border, what='px_inversion_prob'):
 def _load_image(self, index):
     img = self.imgs[index]
     if img is None:  # not cached
-        path = self.img_files[index]
-        img = cv2.imread(path)  # BGR
-        assert img is not None, 'Image Not Found ' + path
+        img = self.read_image(index)  # BGR
         h0, w0 = img.shape[:2]  # orig hw
         r = self.img_size / max(h0, w0) if self.resize == 'fit' else self.scale  # resize image to img_size
         if r != 1:  # always resize down, only resize up if training with augmentation

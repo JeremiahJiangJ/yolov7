@@ -15,7 +15,10 @@
 # specialist (start) and 4% for finetune, split among the simulated sources ~ frames ^ power; the real sources share the
 # rest by the purpose's rule (--max-repeat caps real sources only). --sim-final fades simulation to that share
 # (front-loaded, linear weight_schedule; specialist: 4% by default). With simulated sources a generalist's epoch_size is
-# the real frame count, and the target must be a real source.
+# the real frame count, and the target must be a real source. A simulated source with share: S in the data yaml gets
+# its own fixed share S instead (share_final: S2 fades it to S2; --sim-share / --sim-final then apply to the other
+# simulated sources).
+# Curated sources (type: curated, utils/curated.py) count their selected samples; --out writes their fingerprints.
 #
 # Shares of what (--balance-by): the weights set each source's share of the training samples (compute). A sample of a
 # source with small frames holds more frames (mosaic), and object density differs, so the shares of the frames loaded
@@ -46,6 +49,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 import utils.general  # noqa: F401 (import order: utils.general before utils.metrics)
+from utils.curated import is_curated
 from utils.mixed_data import (MixedConfig, WeightSchedule, header_frames_per_sample, largest_remainder, list_images,
                               measure_datasets, measure_sources)
 
@@ -180,7 +184,22 @@ def main():
     real = ~sim
     if not real.any():
         sys.exit('error: every source is simulated: at least one real source is needed')
-    if sim.any():
+    # per-source fixed shares (share: / share_final: on a simulated source), of the --balance-by quantity
+    own, own_final = np.full(len(names), np.nan), np.full(len(names), np.nan)
+    for k, (nm, s) in enumerate(zip(names, srcs)):
+        for key, arr in (('share', own), ('share_final', own_final)):
+            if s.get(key) is None:
+                continue
+            if not sim[k]:
+                sys.exit(f'error: source {nm}: {key}: is for simulated sources (real sources share the rest)')
+            arr[k] = float(s[key])
+            if not 0 <= arr[k] < 1:
+                sys.exit(f'error: source {nm}: {key}: must be in [0, 1), got {s[key]}')
+        if np.isnan(own[k]) and not np.isnan(own_final[k]):
+            sys.exit(f'error: source {nm}: share_final: needs share: (the share it fades from)')
+    fixed = ~np.isnan(own)  # simulated sources with their own share
+    rest = sim & ~fixed  # simulated sources sharing --sim-share
+    if rest.any():
         sim_share = opt.sim_share if opt.sim_share is not None else SIM_SHARE[opt.purpose]
         sim_final = opt.sim_final if opt.sim_final is not None else (
             min(SIM_FINAL_SPECIALIST, sim_share) if opt.purpose == 'specialist' else None)
@@ -192,8 +211,21 @@ def main():
     else:
         if opt.sim_share is not None or opt.sim_final is not None:
             sys.exit('error: --sim-share / --sim-final given, but no source is simulated (simulated: true or '
-                     '--simulated)')
+                     '--simulated), or every simulated source has its own share:')
         sim_share, sim_final = 0.0, None
+    own_end = np.where(np.isnan(own_final), own, own_final)  # the fixed shares at the end of a fade
+    for when, fx, r in (('', own, sim_share), (' (final)', own_end, sim_final if sim_final is not None else sim_share)):
+        total = np.nansum(fx[fixed]) + (r if rest.any() else 0)
+        if sim.any() and total >= 1:
+            sys.exit(f'error: the simulated shares{when} add up to {total:g} (share: {np.nansum(fx[fixed]):g}'
+                     f'{f" + --sim-share {r:g}" if rest.any() else ""}): they must leave room for the real sources')
+    fade_own = bool((fixed & (own_end != own)).any())
+
+    def sim_mix(power, rest_total, end=False):
+        # the simulated sources' shares: their own share:, or rest_total split ~ frames ^ power among the others
+        out = split(n, power, rest, rest_total)
+        out[fixed] = (own_end if end else own)[fixed]
+        return out
 
     # target
     marked = [nm for nm, s in zip(names, srcs) if s.get('target')]
@@ -208,11 +240,18 @@ def main():
         if k not in names:
             sys.exit(f'error: --frames: no source named {k} (sources: {names})')
         given[k] = int(v)
-    files, n = [], []
+    files, n, fingerprints = [], [], {}
     for name, s in zip(names, srcs):
         if name in given:
             files.append(None)
             n.append(given[name])
+        elif is_curated(s):  # the selected samples (reads the curation index and annotations)
+            from utils.curated import parse_source, select, CuratedFiles
+            sel = select(parse_source(s, name)[0])
+            print(f'{name}: {sel.summary()}')
+            fingerprints[name] = sel.fingerprint
+            files.append(CuratedFiles(sel))
+            n.append(len(files[-1]))
         else:
             if 'path' not in s:
                 sys.exit(f'error: source {name} has no path (or give --frames {name}=N)')
@@ -248,7 +287,7 @@ def main():
         for k, s in enumerate(parsed['train_sources']):
             s['weight'], s['target'] = 1, k == t
             if k == t and not s.get('val') and not parsed.get('val'):
-                s['val'] = s['path']
+                s['val'] = True if is_curated(s) else s['path']
         cfg = MixedConfig(parsed)
         with open(opt.hyp) as f:
             hyp = yaml.safe_load(f)
@@ -268,7 +307,8 @@ def main():
         power = 0.0 if opt.purpose == 'balanced' else opt.power
         # with simulated sources an epoch is the real frame count (a pass's worth of real data)
         epoch_size = int(n[real].sum()) if sim.any() else 'total'
-        shares = to_samples(split(n, power, real, 1 - sim_share) + split(n, power, sim, sim_share), per_sample)
+        mix = sim_mix(power, sim_share)
+        shares = to_samples(split(n, power, real, 1 - mix.sum()) + mix, per_sample)
         notes.append(f'shares of the {what} ~ frames ^ {power:g} (' + (
             'equal shares' if power == 0 else 'proportional to the source sizes' if power == 1 else
             'square root' if power == 0.5 else 'between proportional and equal') + ')' +
@@ -298,12 +338,13 @@ def main():
         if not 0 < share <= 1:
             sys.exit(f'error: --target-share must be in (0, 1], got {share}')
         why = 'given' if opt.target_share is not None else f'auto: {int(n[t])} target frames'
-        final_sim = sim_final if opt.purpose == 'specialist' and sim_final is not None else sim_share
+        specialist = opt.purpose == 'specialist'
+        final = sim_mix(opt.power, sim_final if specialist and sim_final is not None else sim_share, end=specialist)
+        final_sim = final.sum()
         others = real.copy()
         others[t] = False
         if share + final_sim > 1:
             sys.exit(f'error: target share {share:g} + simulated share {final_sim:g} > 1')
-        final = split(n, opt.power, sim, final_sim)
         final[t] = share if others.any() else 1 - final_sim
         final += split(n, opt.power, others, 1 - share - final_sim)
         final = to_samples(final, per_sample)
@@ -315,8 +356,8 @@ def main():
                          'small target, also consider freezing the backbone for the first epochs '
                          '(--freeze, --unfreeze-epoch)')
         else:  # specialist: generalist mix first, ramping to the finetune mix
-            shares = to_samples(split(n, opt.power, real, 1 - sim_share) + split(n, opt.power, sim, sim_share),
-                                per_sample)
+            mix = sim_mix(opt.power, sim_share)
+            shares = to_samples(split(n, opt.power, real, 1 - mix.sum()) + mix, per_sample)
             schedule = {'mode': 'linear',
                         'points': [{'progress': SCHEDULE_PROGRESS, 'weights': dict(zip(names, to_weights(final)))}]}
             notes.append(f'from a generic start (e.g. yolov7-tiny.pt): the generalist mix first, linear to the target '
@@ -324,36 +365,48 @@ def main():
                          f'the domain from all sources')
 
     if sim.any():
-        sim_names = ', '.join(nm for nm, x in zip(names, sim) if x)
-        notes.append(f'simulated ({sim_names}): a fixed {sim_share:.0%} of the {what} together, not sized by their '
-                     f'frame count (they would lead the mix); the real sources share the rest' +
+        sim_names = ', '.join(nm for nm, x in zip(names, sim) if x and rest[names.index(nm)])
+        own_names = ', '.join(f'{nm} {own[k]:.0%}' for k, nm in enumerate(names) if fixed[k])
+        notes.append('simulated: fixed shares of the ' + what + ', not sized by their frame count (they would lead the '
+                     'mix): ' + '; '.join(x for x in (f'{sim_names} {sim_share:.0%} together' if rest.any() else '',
+                                                      f'{own_names} (share: in the data yaml)' if fixed.any() else '')
+                                          if x) +
+                     '; the real sources share the rest' +
                      (f'. epoch_size {epoch_size}: the real frames, so an epoch is a pass\'s worth of real data'
                       if isinstance(epoch_size, int) else ''))
         notes.append('simulated: no val set needed (best.pt is picked on real data); check their objects have the '
                      'real cameras\' pixel size (resize, section 9) and watch the real val curves')
-        if sim_final is not None and opt.purpose != 'specialist':  # front-loaded: fade simulation out
-            # sample shares: capped sources fixed, simulated scaled by a, uncapped real by b, so that simulated is
-            # sim_final of the --balance-by quantity: a*Sq*(1-f) - b*f*Uq = f*Cq and a*Ss + b*Us = 1 - Cs
+        if (sim_final is not None or fade_own) and opt.purpose != 'specialist':  # front-loaded: fade simulation
+            # Final sample shares x: capped real sources keep theirs, uncapped real ones are scaled by b, and each
+            # simulated source k gets the final share f_k of the --balance-by quantity: x_k = f_k * P / per_k, with P
+            # the total quantity. Solving for (P, b): (1 - F) P - Rq b = Kq and (sum f_k / per_k) P + Rs b = 1 - Ks
             recv = real & ~hit  # capped sources keep their share
             recv = recv if recv.any() else real
-            fixed = ~sim & ~recv
-            p = shares * per_sample
-            f = sim_final
-            a, b = np.linalg.solve([[p[sim].sum() * (1 - f), -f * p[recv].sum()],
-                                    [shares[sim].sum(), shares[recv].sum()]],
-                                   [f * p[fixed].sum(), 1 - shares[fixed].sum()])
+            kept = ~sim & ~recv
+            q = shares * per_sample
+            f = np.zeros(len(names))
+            f[fixed] = own_end[fixed]
+            if rest.any():
+                f[rest] = (sim_final if sim_final is not None else sim_share) * q[rest] / q[rest].sum()
+            P, b = np.linalg.solve([[1 - f[sim].sum(), -q[recv].sum()],
+                                    [(f[sim] / per_sample[sim]).sum(), shares[recv].sum()]],
+                                   [q[kept].sum(), 1 - shares[kept].sum()])
             final = shares.copy()
-            final[sim] *= a
+            final[sim] = f[sim] * P / per_sample[sim]
             final[recv] *= b
             schedule = {'mode': 'linear',
                         'points': [{'progress': SCHEDULE_PROGRESS,
                                     'weights': dict(zip(names, to_weights(final, ceiling)))}]}
-            notes.append(f'simulated faded linearly to {sim_final:.0%} of the {what} at {SCHEDULE_PROGRESS:.0%} of '
-                         f'--epochs '
+            to = '; '.join(x for x in (f'{sim_names} to {sim_final:.0%}' if rest.any() and sim_final is not None
+                                       else '',
+                                       ', '.join(f'{nm} to {own_end[k]:.0%}' for k, nm in enumerate(names)
+                                                 if fixed[k] and own_end[k] != own[k])) if x)
+            notes.append(f'simulated faded linearly ({to} of the {what}) at {SCHEDULE_PROGRESS:.0%} of --epochs '
                          f'(weight_schedule, front-loaded); the freed share goes to the '
                          f'{"uncapped " if hit.any() else ""}real sources')
         elif opt.purpose == 'specialist':
-            notes.append(f'simulated: {sim_share:.0%} in the generalist mix, {sim_final:.0%} in the target mix')
+            notes.append(f'simulated: {sim_mix(opt.power, sim_share).sum():.0%} in the generalist mix, '
+                         f'{final_sim:.0%} in the target mix')
 
     weights = to_weights(shares, ceiling)
 
@@ -413,6 +466,13 @@ def main():
             s['target'] = True
         if sim[k]:
             s['simulated'] = True
+        if name_fp := fingerprints.get(names[k]):  # training stops if the curated selection is not this one
+            s['fingerprint'] = name_fp
+            if s.get('val'):
+                from utils.curated import parse_source, select
+                v = {} if s['val'] is True else dict(s['val'])
+                v['fingerprint'] = select(parse_source({**s, 'val': v}, names[k])[1]).fingerprint
+                s['val'] = v
         new_srcs.append(s)
     out['train_sources'] = new_srcs
     snippet = {'sampling': 'weighted', 'epoch_size': epoch_size,

@@ -53,6 +53,8 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | A bigger model to guide tiny | `--teacher yolov7.pt` | [11](#11-knowledge-distillation) |
 | IR white-hot and black-hot | `px_inversion_prob:` + `inversion_border:` in the data yaml, `test.py --invert` | [12](#12-ir-polarity-inversion-and-grayscale) |
 | RGB data supplementing IR | `to_gray: 1.0` on the RGB source | [12](#12-ir-polarity-inversion-and-grayscale) |
+| Curated open-source vehicles (the data curation repo) | a `type: curated` source | [8](#curated-open-source-data-type-curated) |
+| Start from a model with other classes | `--transfer-head`, `--class-map OLD=NEW` | [7](#7-training-recipe-options) |
 
 ## Contents
 
@@ -64,8 +66,8 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | 4 | [Label caches: location, validity, clean-up](#4-label-caches) | `--train-cache-path`, `--test-cache-path`, `--keep-cache` | `utils/datasets.py`, `utils/mixed_data.py`, `train.py`, `test.py` |
 | 5 | [AdamW and hyperparameter files](#5-adamw-and-hyperparameter-files) | `--adam`, `data/hyp.{scratch,finetune}.{sgd,adamw}.yaml` | `train.py`, `data/` |
 | 6 | [Evaluation: per-area and per-frequency metrics, configurable fitness](#6-evaluation-and-fitness) | `--area-int`, `--freq-groups`, `--fitness-metric-weights`, `--fitness-area-weights` | `test.py`, `utils/metrics.py`, `train.py` |
-| 7 | [Training recipe options](#7-training-recipe-options) | `--close-mosaic`, `--clip-grad`, `--patience`, `--unfreeze-epoch` | `train.py`, `utils/datasets.py` |
-| 8 | [Multi-source (weighted) training](#8-multi-source-weighted-training) | `train_sources:` in the data yaml | `utils/mixed_data.py`, `train.py`, `test.py` |
+| 7 | [Training recipe options](#7-training-recipe-options) | `--close-mosaic`, `--clip-grad`, `--patience`, `--unfreeze-epoch`, `--transfer-head` | `train.py`, `utils/datasets.py`, `utils/transfer.py` |
+| 8 | [Multi-source (weighted) training](#8-multi-source-weighted-training), incl. [curated open-source data](#curated-open-source-data-type-curated) | `train_sources:` in the data yaml (`type: curated` sources) | `utils/mixed_data.py`, `utils/curated.py`, `train.py`, `test.py` |
 | 9 | [Native-scale loading and augmentation](#9-native-scale-loading-and-augmentation) | `resize:` in the data yaml, `scale_min` / `scale_max` in the hyp | `utils/datasets.py`, `utils/autoanchor.py` |
 | 10 | [Repeat-factor sampling for rare classes](#10-repeat-factor-sampling) | `repeat_factor_threshold:` in the data yaml | `utils/mixed_data.py`, `utils/datasets.py` |
 | 11 | [Knowledge distillation](#11-knowledge-distillation) | `--teacher`, `--distill-weight` | `utils/distill.py`, `train.py`, `train_aux.py` |
@@ -76,7 +78,7 @@ Also: [Behaviour changes without new flags](#behaviour-changes-without-new-flags
 [Known limitations](#known-limitations), [Citation](#citation).
 
 `train.py` has every feature. `train_aux.py` (W6 / E6 / D6 / E6E models with auxiliary heads) has 1-6, 11 and 12 (with a
-stock data yaml), not 4's automatic cache deletion, 7, 8, 9 or 10.
+stock data yaml) and `--transfer-head`, not 4's automatic cache deletion, the rest of 7, 8, 9 or 10.
 
 ---
 
@@ -286,6 +288,7 @@ All off by default; in `train.py`.
 | `iou_loss: wiou` (hyp) | Box loss Wise-IoU v3 ([Tong et al. 2023](https://arxiv.org/abs/2301.10051)) instead of CIoU: `1 - IoU` scaled up with centre distance, times a non-monotonic focusing weight of its "outlier degree" (`1 - IoU` / its running mean): most weight for ordinary boxes, less for very good ones and for outliers such as loose or wrong labels. Optional `wiou_alpha` (1.9), `wiou_delta` (3), `wiou_halflife` (7000 batches, running mean; updated in training only, restarts at resume). Blends with `nwd` like CIoU | `utils/loss.py: wiou_v3()`, `box_loss()` |
 | `slide: 1` (hyp) | Slide loss on objectness ([Yu et al. 2022](https://arxiv.org/abs/2208.02019)): weight `e^(1 - mu)` for positives just below `mu` (the mean IoU of the level's positives), `e^(1 - IoU)` above, 1 for negatives: emphasises the hard cases near the positive / negative boundary, for recall | `utils/loss.py: SlideLoss` |
 | `--unfreeze-epoch N` | Train with `--freeze` layers frozen, then unfreeze them from epoch N | re-enables `requires_grad` (frozen weights are already in the optimizer); not in DDP mode |
+| `--transfer-head` (`--class-map OLD=NEW ...`) | Start from `--weights` trained with other classes without losing the head. Stock loading keeps the head only when `nc` matches (and then by class index, whatever the names); otherwise the whole head starts fresh. This copies, at every level and anchor, the box and objectness outputs (class-agnostic: "where is an object" carries over) and the class outputs of classes with the same name, plus the `--class-map` pairs (names or indices, e.g. `--class-map vehicle=car` from a 1-class model, or `--class-map car=vehicle` from COCO); unmapped classes start fresh (prior bias). Without the flag, a warning names checkpoint classes that differ from the data yaml's | `utils/transfer.py`: the output convolutions (`m`, and `m2` of `IAuxDetect`) and `ImplicitM` scales are copied channel by channel, `ImplicitA` and (unless `--cfg` / hyp anchors are given) the anchors whole; the detection layer type, levels, anchors per level and input channels must match (error otherwise). The log line lists what was copied. `train.py` and `train_aux.py`; ignored on `--resume` |
 
 ---
 
@@ -338,7 +341,7 @@ Per-source keys (most can also be set at the top level as the default for every 
 |---|---|---|
 | `name` | `source<i>` | used in logs, `weight_schedule`, `epoch_size`, `test.py --source` |
 | `path` | required | training images: a dir or list file, or a list of them, pooled into one source as stock YOLOv7 pools `train: [a, b]` |
-| `weight` | required for `weighted` | relative training share (normalised, any scale): 60 / 40 = 60% / 40% of the samples |
+| `weight` | required for `weighted` | relative training share (normalised, any scale): 60 / 40 = 60% / 40% of the samples. 0: never sampled, but its `val` is still validated every epoch (e.g. your cameras, reported while pretraining on other data) |
 | `target` | `false` | exactly one source: its `val` drives fitness / `best.pt` / `--patience`; autoanchor uses it |
 | `val` | none | target: required (or a top-level `val:`). Other sources: opt-in validation, reported only. A list is pooled too |
 | `resize` | top-level `resize`, else `fit` | `fit`: long side resized to `--img-size` (stock YOLOv7). `native`: never resized, objects keep their pixel size, `--img-size` is the training crop size. Number: fixed scale factor, for sources whose objects are at a different pixel scale (section 9) |
@@ -351,6 +354,8 @@ Per-source keys (most can also be set at the top level as the default for every 
 | `label_folder` | top-level, else `--label-folder-name` | label folder next to `images` |
 | `cache_images` | target: `--cache-images`, others: off | cache this source's images in RAM |
 | `simulated` | `false` | marks a simulated (synthetic) source for `tools/propose_weights.py` (fixed share, never the target); training ignores it |
+| `share`, `share_final` | none | simulated sources: this source's own fixed share (and the share a fade ends at) for `tools/propose_weights.py`, instead of a part of `--sim-share`; training ignores them |
+| `type` | none | `curated`: a curated open-source selection read in place ([below](#curated-open-source-data-type-curated)): `root:` and selection keys instead of `path:` |
 | `cache_path`, `val_cache_path` | from `--train-cache-path` / `--test-cache-path`, else next to the labels | this source's label cache file or directory (overrides the flags, section 4) |
 
 ### Several datasets in one source
@@ -368,6 +373,56 @@ This is also how to have "several targets": put them in the one target source.
 
 Within a source frames are sampled uniformly, so the larger folder dominates. If the folders need their own share,
 give them their own source (with its own `weight`) instead.
+
+### Curated open-source data (`type: curated`)
+
+Open-source datasets prepared by the data curation repo (its `curated_dataset/` folder: images in their original
+formats, `_index/samples.parquet`, `<dataset>/annotation_<split>.parquet`, `manifest.json`) are read in place: no
+conversion to YOLO label files, and its dataset selection (the curated variants) is applied as the curation repo
+defines it. A curated source is an ordinary source otherwise: weight, `resize`, mosaic, val, every tool.
+
+```yaml
+  - name: open_vehicles
+    type: curated
+    root: /mnt/datasets/curated_dataset
+    variant: bal50                   # dedup | bal50 | bal25 | bal50_hard | ... | bal / rand / rand_dedup + budget: N
+    modality: rgb                    # rgb (EO models) | ir (IR models): required, never mixed
+    # datasets: [...] / exclude_datasets: [...] / domains: [uav, aerial, satellite, synthetic]   (default: all)
+    vehicle_class: 0                 # the class curated vehicles become (default 0)
+    weight: 10
+    simulated: true                  # a fixed share in propose_weights (share: for its own share)
+    val: {split: val, eval_variant: dedup_noleak, max_samples: 5000}   # optional
+```
+
+- **Unit.** A curated sample (a row of `_index/samples.parquet`): a whole image, or a 1024 px tile of an image whose
+  long side is above 2048 px. Each sample is one frame here: its window is cropped out of the image when loaded (and
+  shrunk to the image's `valid_region`, as the curation repo's loader does).
+- **Selection.** Train: the variant's filter on the curation index (the variants are train-only). `variant:` uses a
+  copy of the curation repo's list (`utils/curated.py: VARIANTS`); `curation_repo: /path/to/repo` uses the repo's own
+  `curation.subsets.query_for()` instead (for variants added later), and `query:` takes any pandas query on the
+  index. `datasets:` keeps only those datasets, `exclude_datasets:` drops some, `domains:` keeps the datasets of
+  those domains (from `manifest.json`).
+- **Labels.** Objects of super class `vehicle` (car, van, truck, bus, motorcycle, ... every vehicle type) become class
+  `vehicle_class`; persons, cycles (riders included) and others are background. An object belongs to a window if at
+  least 50% of its box is inside (`min_in_window`; its centre for zero-area boxes), as in the curation repo, and is
+  clipped to it. **Samples overlapping an `ignore` region are skipped** (this loader has no ignore masking).
+- **Val** (optional, reported only unless the source is the target): `split` (`val` or `test`), `eval_variant`
+  (`raw`, `dedup`, `dedup_noleak`: without near-duplicates of train; default) or `query`, and `max_samples` (a fixed,
+  seeded subset; `seed`) to keep per-epoch validation short. `val: true` takes the defaults.
+- **Fingerprint.** Every selection is logged with its size and a fingerprint (`<samples>:<hash of the sample ids>`).
+  `tools/propose_weights.py --out` writes them into the yaml (`fingerprint:` on the source and its val); training then
+  stops if the selection is no longer the one the weights were proposed for (the curation was re-run, or the selection
+  keys changed). Remove `fingerprint:` to accept a new selection.
+- **Cost.** No label cache: the selection and the window labels are computed from the parquet files when the dataset
+  is built (vectorised; scales with the annotations of the selected images). Needs `pandas` and `pyarrow`.
+- **Equal budgets for variant comparisons** (dedup vs bal50, as the curation repo recommends: equal iterations, not
+  equal epochs): an integer `epoch_size` (e.g. 100000) times `--epochs` is the same number of samples whatever the
+  variant's size. [`data/mixed/curated_pretrain.yaml`](data/mixed/curated_pretrain.yaml) is a pretraining example with
+  your cameras as weight-0 sources, validated every epoch.
+
+Works in `train.py`, `test.py` (`--source <name>`: its val), the dry run, `tools/propose_weights.py` (frame counts =
+selected samples), `tools/class_audit.py` and `tools/inspect_sample.py` (the image file and window of a sample: give
+part of its id, `<dataset>/<relative image path>#<tile id>`, as `--image`).
 
 ### How it works
 
@@ -418,6 +473,12 @@ sized by their frame count, which would let a large simulated set lead the mix: 
   whatever the simulated count.
 - The target must be a real source (without `--target`, the smallest real source is marked). Simulated sources need
   no val set; check that their objects have the real cameras' pixel size (`resize`, section 9).
+- **Own shares**: `share: S` on a simulated source fixes its share at S (of the `--balance-by` quantity), e.g. a
+  curated open-source source at 10% next to a simulator at `--sim-share`; the other simulated sources split
+  `--sim-share`, the real sources the rest. `share_final: S2` fades that source linearly to S2 (as `--sim-final` does
+  for the others; `--sim-final` leaves sources with their own share alone). Their sum must leave room for the real
+  sources.
+- Curated sources (`type: curated`) count their selected samples, and `--out` writes their selection fingerprints.
 
 **Shares of what (`--balance-by`).** The weights set each source's share of the training samples (compute). A sample of
 a source with small frames holds more frames (mosaic), and object density differs between sources, so the shares of the
@@ -729,7 +790,8 @@ and `0.5`), against 16-19% with the border set to 0.
 | `tools/propose_weights.py` | Proposes `train_sources` weights for a purpose (generalist, balanced, finetune, specialist), as shares of the samples, frames loaded or objects, with a fixed share for simulated sources (section 8) |
 | `python -m utils.mixed_data` | Dry run of a multi-source config: the data plan without training (section 8) |
 | `cfg/training/yolov7-tiny-p2.yaml` | yolov7-tiny with a fourth, stride-4 (P2) output for small objects: 6.05M parameters, 14.6 GFLOPs at 640 (stock 13.0), 4x the predictions before NMS. Layers 0-76 equal yolov7-tiny's, so `yolov7-tiny.pt` transfers to all but the P2 branch and the detection layer; the objectness loss weights become P2-P5 [4, 4, 1, 0.4] (`utils/loss.py: obj_balance`) |
-| `data/mixed/template.yaml` | Commented multi-source template (target camC, supplementary camA / camB, IR / RGB example) |
+| `data/mixed/template.yaml` | Commented multi-source template (target camC, supplementary camA / camB, IR / RGB, simulated and curated examples) |
+| `data/mixed/curated_pretrain.yaml` | Pretraining on curated open-source vehicles with an equal budget per variant, cameras as weight-0 val sources |
 | `data/mixed/1_...` to `6_...` | Experiment ladder (below) |
 | `scripts/train_mixed_ladder.sh` | Trains and tests the ladder with identical settings (`STEPS="1 5 6"` for a subset) |
 | `scripts/train_default.sh`, `train_weighted.sh`, `train_distill.sh` | Example training commands |
@@ -788,10 +850,12 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 |---|---|
 | `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling |
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
-| `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training |
+| `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
+| `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target |
+| `tests/test_transfer.py` | `--transfer-head`: 1 -> 6 classes with a class map and 6 -> 1 by name give the checkpoint's box / objectness and mapped class outputs exactly; unmapped classes keep the fresh initialisation; mismatched heads and bad maps refused |
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; no NaN from saturated scores; no targets on CPU; non-square images; no autograd graph |
 | `tests/test_models.py` | yolov7-tiny and the P2 config: strides, loss weights, both losses, output shapes, pretrained weight transfer; NWD values and the box-loss blend; NWD assignment (stock unchanged, more positives for small objects); Wise-IoU v3 (value, focusing, running mean in training only); slide loss weights; new losses off by default; training steps with all of them |
-| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical |
+| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, `test.py --source` on the curated val, then a fine-tune with `--transfer-head --class-map` |
 
 **Earlier manual checks**, all on CPU with synthetic data (generated frames with known objects; real camera data and
 GPUs were not available):
@@ -821,6 +885,9 @@ GPUs were not available):
 - Resumed runs are not bit-identical to uninterrupted ones (fp16 checkpoints).
 - `--evolve` is untested with the new options, and `--fitness-area-weights` is refused with it.
 - Repeat-factor sampling is only available through a multi-source data yaml (a single source works).
+- Curated sources: tested on a synthetic `curated_dataset/` built to the curation repo's schema, not on the real one
+  (check the logged selection sizes against the repo's report first). Samples with ignore regions are skipped, not
+  masked. `variant:` uses a copy of the repo's variant list: set `curation_repo:` if the repo's list changed.
 
 ## Citation
 

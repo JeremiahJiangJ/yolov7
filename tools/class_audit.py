@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 import utils.general  # noqa: F401 (import order: utils.general before utils.metrics)
 from utils.datasets import DEFAULT_LABEL_FOLDER, img2label_paths
 from utils.metrics import FREQ_GROUPS
+from utils.curated import is_curated
 from utils.mixed_data import MixedConfig, is_mixed, list_images
 
 
@@ -39,8 +40,21 @@ def group_of(frames):
     return 'absent'
 
 
+def scan_curated(spec, scale):
+    """scan() for a curated selection (utils/curated.py): labels and window sizes from the selection."""
+    from utils.curated import select
+    sel = select(spec)
+    s = float(scale) if scale not in ('fit', 'native') else 1.0
+    for f, lb, (w, h) in zip(sel.ids, sel.labels, sel.shapes):
+        for c, _, _, bw, bh in lb:
+            yield int(c), min(bw * w, bh * h) * s, f, max(w, h)
+
+
 def scan(path, label_folder, scale, split_name):
     """Yield (class, smallest side in px as training sees it, frame id, frame long side in px) for every label."""
+    if is_curated(path):
+        yield from scan_curated(path, scale)
+        return
     files = list_images(path)
     bad = 0
     for f, lb in zip(files, img2label_paths(files, label_folder)):
@@ -89,8 +103,10 @@ def main():
     names = data['names']
     if is_mixed(data):
         cfg = MixedConfig(data, opt.label_folder_name)
-        parts = [(src.name, src.path if opt.split == 'train' else src.val, src.label_folder, src.resize)
-                 for src in cfg.sources if (src.path if opt.split == 'train' else src.val)]
+        # (a curated source's train / val set is its selection, utils.curated.CuratedSpec)
+        train_set = lambda src: src.curated if src.curated is not None else src.path  # noqa: E731
+        parts = [(src.name, train_set(src) if opt.split == 'train' else src.val, src.label_folder, src.resize)
+                 for src in cfg.sources if (train_set(src) if opt.split == 'train' else src.val)]
     else:
         parts = [(opt.split, data[opt.split], opt.label_folder_name, data.get('resize', 'fit'))]
 
@@ -102,7 +118,11 @@ def main():
     sizes = defaultdict(lambda: ([], []))  # (source, class) -> (sizes as trained, sizes resized to --img-size)
     n_frames = 0
     for src_name, path, folder, scale in parts:
-        n_frames += len(list_images(path))
+        if is_curated(path):
+            from utils.curated import select
+            n_frames += len(select(path).ids)
+        else:
+            n_frames += len(list_images(path))
         s_raw = 1.0 if scale in ('fit', 'native') else float(scale)
         for c, side, f, long_side in scan(path, folder, scale, src_name):
             if not 0 <= c < len(names):

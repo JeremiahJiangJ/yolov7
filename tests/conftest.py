@@ -90,3 +90,79 @@ def sample_boxes(labels, shape):
 
 def pytest_configure(config):
     config.addinivalue_line('markers', 'slow: end-to-end train.py / test.py runs (deselect with -m "not slow")')
+
+
+def make_curated(root):
+    """A small curated_dataset/ folder in the data curation repo's layout (manifest.json, _index/samples.parquet,
+    _index/images.parquet, <dataset>/annotation_<split>.parquet), with white square vehicles, grey square persons,
+    one sample overlapping an ignore region and one image with a valid_region. Returns (root, facts)."""
+    import json
+    import pandas as pd
+    root = Path(root)
+    rng = np.random.default_rng(0)
+    samples, images, ann = [], [], {}
+
+    def add_image(ds, split, rel, size, modality, objects, windows, flags, valid=None, colour=(60, 60, 60)):
+        w, h = size
+        img = np.zeros((h, w, 3), np.uint8)
+        img[:] = colour
+        for cls, (x0, y0, x1, y1) in objects:
+            img[int(y0):int(y1), int(x0):int(x1)] = 255 if cls not in ('person', 'ignore') else 128
+            sup = {'car': 'vehicle', 'truck': 'vehicle', 'person': 'person', 'ignore': 'ignore'}[cls]
+            ann.setdefault((ds, split), []).append(dict(relative_image_path=rel, combined_classname=cls,
+                                                        super_class=sup, xmin=x0, ymin=y0, xmax=x1, ymax=y1))
+        f = root / ds / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(f), img)
+        images.append(dict(dataset=ds, relative_image_path=rel, valid_region=valid))
+        for t, win in enumerate(windows):
+            samples.append(dict(dataset=ds, modality=modality, split=split, relative_image_path=rel, tile_id=t,
+                                x0=win[0], y0=win[1], x1=win[2], y1=win[3], pair_key=None,
+                                domain='uav' if ds == 'dsA' else 'satellite', n_objects=len(objects),
+                                is_background=not objects, **flags))
+
+    def squares(n, w, h, s=24):
+        out = []
+        for _ in range(n):
+            x, y = int(rng.integers(0, w - s)), int(rng.integers(0, h - s))
+            out.append(('car', (x, y, x + s, y + s)))
+        return out
+
+    flags_all = dict(cur_dedup=True, cur_bal50=True, cur_eval_leak=False, cur_bal_rank=0)
+    for i in range(6):  # dsA rgb train: 6 frames, bal50 keeps the even ones
+        f = dict(flags_all, cur_bal50=i % 2 == 0, cur_bal_rank=i)
+        add_image('dsA', 'train', f'images/a{i}.png', (640, 480), 'rgb', squares(3, 640, 480), [(0, 0, 640, 480)], f)
+    add_image('dsA', 'train', 'images/person.png', (640, 480), 'rgb',  # persons only: a background sample
+              [('person', (100, 100, 130, 130))], [(0, 0, 640, 480)], dict(flags_all, cur_bal_rank=6))
+    add_image('dsA', 'train', 'images/ign.png', (640, 480), 'rgb',  # overlaps an ignore region: skipped
+              [('car', (10, 10, 40, 40)), ('ignore', (300, 300, 400, 400))], [(0, 0, 640, 480)],
+              dict(flags_all, cur_bal_rank=7))
+    add_image('dsA', 'train', 'images/valid.png', (640, 480), 'rgb',  # valid_region cuts the right 140 px
+              [('car', (100, 100, 130, 130)), ('car', (560, 100, 590, 130))], [(0, 0, 640, 480)],
+              dict(flags_all, cur_bal_rank=8), valid=[0.0, 0.0, 500.0, 480.0])
+    for i in range(3):  # dsA ir train
+        add_image('dsA', 'train', f'ir/a{i}.png', (640, 512), 'ir', squares(2, 640, 512), [(0, 0, 640, 512)],
+                  dict(flags_all, cur_bal_rank=i))
+    # dsB: a 2400 x 1024 satellite image in 3 tiles; a car across the first tile edge (60% in tile 0, 40% in tile 1)
+    add_image('dsB', 'train', 'big.png', (2400, 1024), 'rgb',
+              [('car', (1000, 500, 1040, 540)), ('truck', (1500, 200, 1540, 260))],
+              [(0, 0, 1024, 1024), (824, 0, 1848, 1024), (1376, 0, 2400, 1024)], dict(flags_all, cur_bal_rank=9))
+    for i in range(5):  # val: dsA, one near-duplicate of train (eval leak)
+        add_image('dsA', 'val', f'images/v{i}.png', (640, 480), 'rgb', squares(2, 640, 480), [(0, 0, 640, 480)],
+                  dict(flags_all, cur_eval_leak=i == 4))
+    idx = root / '_index'
+    idx.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(samples).to_parquet(idx / 'samples.parquet')
+    pd.DataFrame(images).to_parquet(idx / 'images.parquet')
+    for (ds, split), rows in ann.items():
+        pd.DataFrame(rows).to_parquet(root / ds / f'annotation_{split}.parquet')
+    (root / 'manifest.json').write_text(json.dumps({'datasets': {'dsA': {'domain': 'uav', 'obb': False},
+                                                                 'dsB': {'domain': 'satellite', 'obb': False}}}))
+    return str(root)
+
+
+@pytest.fixture(scope='session')
+def curated(tmp_path_factory):
+    pytest.importorskip('pandas')
+    pytest.importorskip('pyarrow')
+    return make_curated(tmp_path_factory.mktemp('curated') / 'curated_dataset')

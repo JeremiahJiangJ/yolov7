@@ -1,0 +1,45 @@
+# Pretraining on curated open-source vehicles (README.md, section 8, "Curated open-source data"), e.g. to compare the
+# curation variants (dedup vs bal50) before adding the better one to the camera mix against forgetting.
+#
+# Equal budgets for every variant (the curation repo's guidance: equal iterations, not epochs): an integer
+# epoch_size times --epochs fixes the training samples whatever the variant's size, e.g. 100000 x 58 = 5.8M samples.
+# Only the variant line changes between the runs.
+#
+# 1. Check the selection and the plan (reads the curation index and annotations; no training):
+#      python -m utils.mixed_data --data data/mixed/curated_pretrain.yaml --epochs 58 --img-size 640
+# 2. Train (nc: 6 here so the head matches the camera models; only class 0 has labels):
+#      python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml \
+#        --data data/mixed/curated_pretrain.yaml --hyp data/hyp.scratch.tiny.yaml --epochs 58 \
+#        --batch-size 64 --img-size 640 640 --seed 42 --device 0 --workers 8 --project runs/pretrain --name bal50
+#    yolov7-tiny.pt has the 80 COCO classes: its head is not loaded (add --transfer-head --class-map car=vehicle to
+#    keep its box / objectness outputs and its car class).
+# 3. Test on your cameras: python test.py --data data/mixed/curated_pretrain.yaml --source camA --weights ...
+# 4. Fine-tune / mix: --weights runs/pretrain/bal50/weights/best.pt with your camera data yaml (same nc: the head
+#    loads as is; another nc or class names: --transfer-head, with --class-map OLD=NEW where names differ).
+
+nc: 6
+names: ['vehicle', 'class1', 'class2', 'class3', 'class4', 'class5']   # your class names; class 0 takes all vehicles
+
+resize: native
+epoch_size: 100000        # samples per epoch: x --epochs = the budget, equal for every variant
+
+train_sources:
+  - name: open
+    type: curated
+    root: /mnt/datasets/curated_dataset           # the curation repo's curated_dataset/ folder
+    variant: bal50                                # the run's variant: dedup | bal50 | ... | bal + budget: N
+    modality: rgb                                 # rgb for EO models, ir for IR models
+    # exclude_datasets: []                        # default: every dataset in the variant
+    vehicle_class: 0
+    target: true                                  # its val picks best.pt in pretraining
+    weight: 100
+    simulated: true
+    val: {split: val, eval_variant: dedup_noleak} # the whole val split (no max_samples) for model selection
+
+  # Your cameras, weight 0: never trained on here, but validated every epoch (source_results.txt) to see how the
+  # pretraining transfers. Remove to save validation time.
+  - name: camA
+    path: /data/camA/images/train
+    val: /data/camA/images/val
+    label_folder: labels
+    weight: 0

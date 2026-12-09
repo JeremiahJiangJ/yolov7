@@ -69,22 +69,30 @@ def main():
     out = Path(opt.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    # labels: the file vs what training uses (the label cache)
-    lp = img2label_paths([path], d.label_folder_name)[0]
+    curated = hasattr(d, 'selection')  # a curated source (utils/curated.py): a window of an image file
     print(f'source {names[k]}, index {i}: {path}')
-    print(f'label file: {lp}')
-    print('  ' + (Path(lp).read_text().strip().replace('\n', '\n  ') if Path(lp).exists() else '(missing)'))
+    if curated:
+        file, window = d._window[path]
+        print(f'image file: {file}, window x0 y0 x1 y1 {window.tolist()} (labels from the curated annotations)')
+    else:  # labels: the file vs what training uses (the label cache)
+        lp = img2label_paths([path], d.label_folder_name)[0]
+        print(f'label file: {lp}')
+        print('  ' + (Path(lp).read_text().strip().replace('\n', '\n  ') if Path(lp).exists() else '(missing)'))
     print(f'labels training uses (class, x, y, w, h normalised; {len(d.labels[i])}):')
     print('  ' + str(np.round(d.labels[i], 6)).replace('\n', '\n  '))
 
     # size: the cache's (EXIF-corrected) size vs the frame as loaded
-    with Image.open(path) as im:
-        raw, ex = im.size, exif_size(im)
-        orient = (im.getexif() or {}).get(274)
     img, (h0, w0), _ = _load_image(d, i)
-    print(f'size: file {raw[0]}x{raw[1]}, EXIF-corrected {ex[0]}x{ex[1]} (orientation tag {orient}), '
-          f'cache {int(d.shapes[i][0])}x{int(d.shapes[i][1])}, loaded {img.shape[1]}x{img.shape[0]} '
-          f'(resize {d.resize})')
+    if curated:
+        print(f'size: window {int(d.shapes[i][0])}x{int(d.shapes[i][1])}, loaded {img.shape[1]}x{img.shape[0]} '
+              f'(resize {d.resize})')
+    else:
+        with Image.open(path) as im:
+            raw, ex = im.size, exif_size(im)
+            orient = (im.getexif() or {}).get(274)
+        print(f'size: file {raw[0]}x{raw[1]}, EXIF-corrected {ex[0]}x{ex[1]} (orientation tag {orient}), '
+              f'cache {int(d.shapes[i][0])}x{int(d.shapes[i][1])}, loaded {img.shape[1]}x{img.shape[0]} '
+              f'(resize {d.resize})')
     if (img.shape[1], img.shape[0]) != tuple(int(x * (d.scale or 1)) for x in d.shapes[i]) and d.resize != 'fit':
         print('WARNING: the loaded size differs from the cached size: labels will be misplaced')
 
