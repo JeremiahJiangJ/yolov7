@@ -5,12 +5,17 @@
 # every level and for every anchor:
 #   - the box (x, y, w, h) and objectness outputs: they are class-agnostic, so "where is an object" carries over;
 #   - the class outputs of mapped classes: old class -> new class, by identical names, plus --class-map OLD=NEW pairs
-#     (names or indices; e.g. a 1-class 'vehicle' model into class 'car' of a 6-class model);
+#     (names or indices; e.g. a 1-class 'vehicle' model into class 'car' of a 6-class model). One old class may start
+#     several new ones (vehicle=car vehicle=truck: subclasses of a pretrained parent class); each new class has at
+#     most one source. Many pairs: a yaml file instead, --class-map map.yaml with {old: new} or {old: [new, ...]};
 # in the output convolutions (m, and m2 of IAuxDetect) and the ImplicitM scales (im); ImplicitA (ia) and, unless new
 # anchors are given (--cfg / hyp anchors), the anchors are copied whole. Unmapped new classes keep the fresh
 # initialisation (prior bias). The detection layer types, levels, anchors per level and input channels must match.
 
+from pathlib import Path
+
 import torch
+import yaml
 
 HEADS = ('Detect', 'IDetect', 'IAuxDetect')
 
@@ -24,17 +29,31 @@ def _index(x, names, what):
     raise ValueError(f'--class-map: {x!r} is not a {what} class name or index ({what} classes: {names})')
 
 
-def class_map(old_names, new_names, pairs=None):
-    """{old class index: new class index}: identical names, then the OLD=NEW pairs (names or indices), which replace
-    identical-name matches of the same old or new class."""
-    m = {i: new_names.index(n) for i, n in enumerate(old_names) if n in new_names}
-    for p in pairs or []:
-        if '=' not in p:
-            raise ValueError(f'--class-map takes OLD=NEW, got {p!r}')
-        o, n = p.split('=', 1)
-        o, n = _index(o, old_names, 'checkpoint'), _index(n, new_names, 'new')
-        m = {k: v for k, v in m.items() if v != n}
-        m[o] = n
+def map_pairs(items):
+    """--class-map arguments -> [(old, new), ...] strings: OLD=NEW pairs, or yaml files {old: new} / {old: [new, ...]}."""
+    pairs = []
+    for it in items or []:
+        if it.endswith(('.yaml', '.yml')) and '=' not in it:
+            with open(it) as f:
+                d = yaml.safe_load(f) or {}
+            if not isinstance(d, dict):
+                raise ValueError(f'--class-map {it}: expected a mapping {{old: new}} or {{old: [new, ...]}}')
+            for o, ns in d.items():
+                for n in ns if isinstance(ns, list) else [ns]:
+                    pairs.append((str(o), str(n)))
+        elif '=' in it:
+            pairs.append(tuple(it.split('=', 1)))
+        else:
+            raise ValueError(f'--class-map takes OLD=NEW pairs or a .yaml file, got {it!r}')
+    return pairs
+
+
+def class_map(old_names, new_names, items=None):
+    """{new class index: old class index}: identical names, then the --class-map pairs (names or indices), which
+    replace the source of their new class. One old class can be the source of several new classes."""
+    m = {new_names.index(n): i for i, n in enumerate(old_names) if n in new_names}
+    for o, n in map_pairs(items):
+        m[_index(n, new_names, 'new')] = _index(o, old_names, 'checkpoint')
     return m
 
 
@@ -45,7 +64,7 @@ def _copy(dst, src, na, cmap, dim):
     d = d.view(na, -1, *d.shape[1:])
     s = s.view(na, -1, *s.shape[1:])
     d[:, :5] = s[:, :5]
-    for o, n in cmap.items():
+    for n, o in cmap.items():
         d[:, 5 + n] = s[:, 5 + o]
 
 
@@ -64,7 +83,7 @@ def transfer_head(model, ckpt_model, cmap, copy_anchors=True):
             if a.in_channels != b.in_channels:
                 raise ValueError(f'--transfer-head: head input channels differ ({b.in_channels} in the checkpoint, '
                                  f'{a.in_channels} in the model): not the same architecture')
-    if any(not 0 <= n < d.nc for n in cmap.values()) or any(not 0 <= o < s.nc for o in cmap):
+    if any(not 0 <= n < d.nc for n in cmap) or any(not 0 <= o < s.nc for o in cmap.values()):
         raise ValueError(f'--transfer-head: class map {cmap} out of range (checkpoint nc {s.nc}, model nc {d.nc})')
     with torch.no_grad():
         for dm, sm in convs:
@@ -80,8 +99,8 @@ def transfer_head(model, ckpt_model, cmap, copy_anchors=True):
             d.anchor_grid.copy_(s.anchor_grid.to(d.anchor_grid.device))
     old = list(getattr(ckpt_model, 'names', [str(i) for i in range(s.nc)]))
     new = list(getattr(model, 'names', [str(i) for i in range(d.nc)]))
-    mapped = ', '.join(f'{old[o]} -> {new[n]}' for o, n in sorted(cmap.items(), key=lambda x: x[1])) or 'none'
-    fresh = [new[i] for i in range(d.nc) if i not in cmap.values()]
+    mapped = ', '.join(f'{old[o]} -> {new[n]}' for n, o in sorted(cmap.items())) or 'none'
+    fresh = [new[i] for i in range(d.nc) if i not in cmap]
     return (f'transfer-head: box + objectness copied ({d.nl} levels x {d.na} anchors'
             f'{", anchors" if copy_anchors else ", new anchors"}); classes copied: {mapped}'
             + (f'; new (fresh init): {", ".join(fresh)}' if fresh else ''))

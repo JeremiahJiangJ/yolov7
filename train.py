@@ -730,7 +730,8 @@ if __name__ == '__main__':
                              'with the same name (or --class-map) into the new head; other classes start fresh')
     parser.add_argument('--class-map', nargs='+', default=None, metavar='OLD=NEW',
                         help='--transfer-head: checkpoint class -> data yaml class (names or indices), in addition to '
-                             'identical names, e.g. --class-map vehicle=car')
+                             'identical names, e.g. --class-map vehicle=car vehicle=truck (one old class may start '
+                             'several new ones), or a yaml file {old: new} / {old: [new, ...]}')
     parser.add_argument('--cfg', type=str, default='', help='model.yaml path')
     parser.add_argument('--data', type=str, default='data/coco.yaml', help='data.yaml path')
     parser.add_argument('--hyp', type=str, default='data/hyp.scratch.p5.yaml', help='hyperparameters path')
