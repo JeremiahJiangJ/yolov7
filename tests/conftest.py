@@ -150,6 +150,9 @@ def make_curated(root):
     for i in range(5):  # val: dsA, one near-duplicate of train (eval leak)
         add_image('dsA', 'val', f'images/v{i}.png', (640, 480), 'rgb', squares(2, 640, 480), [(0, 0, 640, 480)],
                   dict(flags_all, cur_eval_leak=i == 4))
+    for i in range(3):  # test: dsA
+        add_image('dsA', 'test', f'images/t{i}.png', (640, 480), 'rgb', squares(2, 640, 480), [(0, 0, 640, 480)],
+                  flags_all)
     idx = root / '_index'
     idx.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(samples).to_parquet(idx / 'samples.parquet')

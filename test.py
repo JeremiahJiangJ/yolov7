@@ -95,8 +95,11 @@ def test(data,
         task = opt.task if opt.task in ('train', 'val', 'test') else 'val'  # path to train/val/test images
         if mixed:  # train_sources data yaml: a source's val set (default: the target's), at its own resize mode
             src = mixed.target if opt.source is None else mixed.sources[mixed.names.index(opt.source)]
+            if task == 'test':  # the source's test: set (as train.py's final test)
+                assert src.test, f'source "{src.name}" has no test: set'
+                src = dataclasses.replace(src, val=src.test, val_cache_path=None)
             assert src.val, f'source "{src.name}" has no val path'
-            path, resize, label_folder, prefix = src.val, src.resize, src.label_folder, f'val[{src.name}]: '
+            path, resize, label_folder, prefix = src.val, src.resize, src.label_folder, f'{task}[{src.name}]: '
             border, gray = src.inversion_border, src.to_gray
         else:
             path, resize, label_folder, prefix = data[task], data.get('resize', 'fit'), opt.label_folder_name, f'{task}: '

@@ -345,6 +345,7 @@ Per-source keys (most can also be set at the top level as the default for every 
 | `weight` | required for `weighted` | relative training share (normalised, any scale): 60 / 40 = 60% / 40% of the samples. 0: never sampled, but its `val` is still validated every epoch (e.g. your cameras, reported while pretraining on other data) |
 | `target` | `false` | exactly one source: its `val` drives fitness / `best.pt` / `--patience`; autoanchor uses it |
 | `val` | none | target: required (or a top-level `val:`). Other sources: opt-in validation, reported only. A list is pooled too |
+| `test` | none | final test set: after training, `best.pt` (else `last.pt`) is tested once on it and the result written to `final_test.txt` in the run folder ([below](#final-test-test)). A path (or list), or for a curated source a spec like its `val` |
 | `resize` | top-level `resize`, else `fit` | `fit`: long side resized to `--img-size` (stock YOLOv7). `native`: never resized, objects keep their pixel size, `--img-size` is the training crop size. Number: fixed scale factor, for sources whose objects are at a different pixel scale (section 9) |
 | `fg_crop_prob` | top-level, else 0.5 | `native` / factor only: chance a mosaic tile or crop is placed around an object (else at random) |
 | `mosaic_max_cells` | top-level, else 6 | `native` / factor only: max mosaic cells per axis for frames smaller than the tiles (section 9). Lower it if data loading is the bottleneck |
@@ -570,6 +571,33 @@ Every epoch, training also logs what it used (and appends it to `data_usage.txt`
 In DDP the log covers the rank 0 process only (each GPU gets an equal share of the same mix).
 
 ### Validation and testing
+
+#### Final test (`test:`)
+
+A source with `test:` is tested **once, after the last epoch**, on the final model (`best.pt`, or `last.pt` without
+validation), and `final_test.txt` in the run folder gets one row per source (images, labels, P, R, mAP@.5,
+mAP@.5:.95) plus what was tested (for curated sources the selection summary and fingerprint). It is reporting only:
+never fitness, `results.txt`, `best.pt` or `--patience`. Each source is tested on its own and a failure (missing
+folder, unreadable image, out of memory) is logged and written to `final_test.txt` as `FAILED`, never raised, so a
+finished run is not lost. Not run with `--evolve`.
+
+```yaml
+  - name: open
+    type: curated
+    ...
+    val: {split: val, eval_variant: dedup_noleak, max_samples: 5000}   # every epoch, capped
+    test: {eval_variant: dedup_noleak}                                 # once at the end, the whole test split
+  - name: camA
+    path: /data/camA/images/train
+    val: /data/camA/images/val
+    test: /data/camA/images/test
+```
+
+A curated `test:` takes the same keys as its `val:` (`split` defaults to `test`; `eval_variant`, `query`,
+`max_samples`, `seed`, `fingerprint`); `test: true` takes the defaults. The same set without training:
+`python test.py --data your.yaml --weights best.pt --source open --task test`.
+
+#### Per-epoch validation
 
 `best.pt` and all fitness options (`--fitness-metric-weights`, `--area-int`, `--fitness-area-weights`) use the target
 source's val set. Non-target sources with a `val` are validated every epoch at their own scale and logged to
@@ -858,7 +886,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_iou.py` | IoU helpers without `.prod()`: identical values to the `.prod(2)` versions; no `.prod(` left in the torch loss / metric code |
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; no NaN from saturated scores; no targets on CPU; non-square images; no autograd graph |
 | `tests/test_models.py` | yolov7-tiny and the P2 config: strides, loss weights, both losses, output shapes, pretrained weight transfer; NWD values and the box-loss blend; NWD assignment (stock unchanged, more positives for small objects); Wise-IoU v3 (value, focusing, running mean in training only); slide loss weights; new losses off by default; training steps with all of them |
-| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, `test.py --source` on the curated val, then a fine-tune with `--transfer-head --class-map` |
+| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map` |
 
 **Earlier manual checks**, all on CPU with synthetic data (generated frames with known objects; real camera data and
 GPUs were not available):

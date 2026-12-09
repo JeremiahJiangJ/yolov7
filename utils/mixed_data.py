@@ -19,6 +19,7 @@
 # no sampler state to checkpoint. A source's stream (order and augmentations) is also identical whatever the other
 # sources' weights are, so two weightings are compared on the same random draws.
 
+import dataclasses
 import hashlib
 import logging
 import math
@@ -71,6 +72,7 @@ class Source:
     cache_path: Optional[str] = None  # train labels cache file or dir; None: next to the labels
     val_cache_path: Optional[str] = None
     curated: object = None  # type: curated sources: the train selection (utils.curated.CuratedSpec); val is one too
+    test: object = None  # final test set (train.py, after training; test.py --task test): path, or a CuratedSpec
 
 
 def _normalize(w, what):
@@ -127,6 +129,7 @@ class MixedConfig:
     KEYS = {'name', 'path', 'weight', 'target', 'val', 'resize', 'fg_crop_prob', 'mosaic_max_cells',
             'repeat_factor_threshold', 'px_inversion_prob', 'inversion_border', 'to_gray', 'cache_images',
             'label_folder', 'cache_path', 'val_cache_path',
+            'test',  # the final test set, reported once after training (never fitness)
             'simulated', 'share', 'share_final'}  # tools/propose_weights.py only
     # type: curated sources (utils/curated.py) take root: and selection keys instead of path: / label_folder:
 
@@ -151,17 +154,17 @@ class MixedConfig:
             if s.get('type') is not None:
                 assert s['type'] == 'curated', f"train_sources[{i}]: type must be 'curated' (or absent), got {s['type']!r}"
                 from utils.curated import parse_source
-                curated, val = parse_source(s, name)
+                curated, val, test = parse_source(s, name, with_test=True)
                 path = curated.root
             else:
                 unknown = set(s) - self.KEYS
                 assert not unknown, f'train_sources[{i}]: unknown keys {sorted(unknown)}, expected {sorted(self.KEYS)}'
                 assert 'path' in s, f'train_sources[{i}] needs a path'
-                path, val = s['path'], s.get('val')
+                path, val, test = s['path'], s.get('val'), s.get('test')
             if self.sampling == 'weighted':
                 assert 'weight' in s, f"train_sources[{i}] needs a weight (or use sampling: proportional)"
             self.sources.append(Source(
-                name=name, path=path, weight=float(s.get('weight', 1)), curated=curated,
+                name=name, path=path, weight=float(s.get('weight', 1)), curated=curated, test=test,
                 target=bool(s.get('target', False)), val=val,
                 resize=parse_resize(s.get('resize', default_resize)),
                 fg_crop_prob=float(s.get('fg_crop_prob', default_fg)),
@@ -505,14 +508,14 @@ class MixedSourceSampler(Sampler):
 # Loaders
 # ----------------------------------------------------------------------------------------------------------------------
 def source_dataset(src, kind, img_size, batch_size=16, prefix='', **kwargs):
-    """The LoadImagesAndLabels of a source's train (kind 'train') or val ('val') set: image folders / lists, or a
-    curated selection (utils.curated.CuratedImagesAndLabels). kwargs: LoadImagesAndLabels options."""
+    """The LoadImagesAndLabels of a source's train (kind 'train'), val ('val') or test ('test') set: image folders /
+    lists, or a curated selection (utils.curated.CuratedImagesAndLabels). kwargs: LoadImagesAndLabels options."""
     from utils.curated import is_curated
-    spec = src.curated if kind == 'train' else src.val  # (a curated source's val may be a plain top-level val:)
-    if (kind == 'train' and src.curated is not None) or (kind == 'val' and is_curated(spec)):
+    spec = {'train': src.curated, 'val': src.val, 'test': src.test}[kind]  # (a curated val may be a plain path)
+    if (kind == 'train' and src.curated is not None) or (kind != 'train' and is_curated(spec)):
         from utils.curated import CuratedImagesAndLabels
         return CuratedImagesAndLabels(spec, img_size, batch_size, prefix=prefix, **kwargs)
-    return LoadImagesAndLabels(spec if kind == 'val' else src.path, img_size, batch_size, prefix=prefix,
+    return LoadImagesAndLabels(spec if kind != 'train' else src.path, img_size, batch_size, prefix=prefix,
                                label_folder_name=src.label_folder, **kwargs)
 
 
@@ -720,9 +723,13 @@ def list_images(path):
 
 
 def create_val_dataloader(src, imgsz, batch_size, stride, opt, hyp=None, cache=False, world_size=1, workers=8,
-                          prefix='', invert=False):
-    # Validation loader of one source, at its own resize mode (native sources: full frames, padded to the stride)
+                          prefix='', invert=False, kind='val'):
+    # Validation (kind 'val') or test ('test') loader of one source, at its own resize mode (native sources: full
+    # frames, padded to the stride)
     from utils.curated import is_curated
+    if kind == 'test':
+        assert src.test, f'source "{src.name}" has no test set'
+        src = dataclasses.replace(src, val=src.test, val_cache_path=None)
     if is_curated(src.val):
         from utils.datasets import build_dataloader
         dataset = source_dataset(src, 'val', imgsz, batch_size, hyp=hyp, rect=True, cache_images=cache,
@@ -733,7 +740,7 @@ def create_val_dataloader(src, imgsz, batch_size, stride, opt, hyp=None, cache=F
     return create_dataloader(src.val, imgsz, batch_size, stride, opt, hyp=hyp, cache=cache, rect=True, rank=-1,
                              world_size=world_size, workers=workers, pad=0.5, prefix=prefix,
                              cache_path=src.val_cache_path or source_cache_path(getattr(opt, 'test_cache_path', None),
-                                                                                src.name, 'val'),
+                                                                                src.name, kind),
                              label_folder_name=src.label_folder, resize=src.resize,
                              invert_border=src.inversion_border, invert_all=invert,
                              gray_prob=src.to_gray)[0]  # gray if to_gray is 1

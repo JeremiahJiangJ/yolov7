@@ -132,9 +132,10 @@ def _query_for(variant, budget, curation_repo):
     return VARIANTS[variant]
 
 
-def parse_source(s, name='curated'):
-    """(train spec, val spec or None) of a `type: curated` train_sources entry."""
-    extra = {'name', 'weight', 'target', 'val', 'resize', 'fg_crop_prob', 'mosaic_max_cells',
+def parse_source(s, name='curated', with_test=False):
+    """(train spec, val spec or None) of a `type: curated` train_sources entry; with_test: also its test spec (the
+    final test after training, test.py --task test), (train, val, test)."""
+    extra = {'name', 'weight', 'target', 'val', 'test', 'resize', 'fg_crop_prob', 'mosaic_max_cells',
              'repeat_factor_threshold', 'px_inversion_prob', 'inversion_border', 'to_gray', 'cache_images',
              'simulated', 'share', 'share_final'}
     unknown = set(s) - SOURCE_KEYS - extra
@@ -152,24 +153,32 @@ def parse_source(s, name='curated'):
                   valid_region=s.get('valid_region', True))
     train = CuratedSpec(split='train', query=query, fingerprint=s.get('fingerprint'),
                         label=f"{s.get('variant', 'query')} train", **common)
-    v = s.get('val')
+    val = _eval_spec(s.get('val'), common, name, 'val')
+    if with_test:
+        return train, val, _eval_spec(s.get('test'), common, name, 'test')
+    return train, val
+
+
+def _eval_spec(v, common, name, key):
+    """val: / test: of a curated source: true (defaults) or {split, eval_variant | query, max_samples, seed,
+    fingerprint}; split defaults to the key's own split. None if absent."""
     if not v:
-        return train, None
+        return None
     v = {} if v is True else v
-    assert isinstance(v, dict), f'curated source "{name}": val must be true or {{split, eval_variant, max_samples}}'
+    assert isinstance(v, dict), f'curated source "{name}": {key} must be true or {{split, eval_variant, max_samples}}'
     unknown = set(v) - VAL_KEYS
-    assert not unknown, f'curated source "{name}": unknown val keys {sorted(unknown)}, expected {sorted(VAL_KEYS)}'
-    split = v.get('split', 'val')
-    assert split in ('val', 'test'), f'curated source "{name}": val split must be val or test, got {split!r}'
+    assert not unknown, f'curated source "{name}": unknown {key} keys {sorted(unknown)}, expected {sorted(VAL_KEYS)}'
+    split = v.get('split', key)
+    assert split in ('val', 'test'), f'curated source "{name}": {key} split must be val or test, got {split!r}'
     ev = v.get('eval_variant', 'dedup_noleak')
     if 'query' in v:
         vq = v['query']
     else:
         assert ev in EVAL_VARIANTS, f'curated source "{name}": eval_variant must be one of {sorted(EVAL_VARIANTS)}'
         vq = EVAL_VARIANTS[ev]
-    val = CuratedSpec(split=split, query=vq, max_samples=v.get('max_samples'), seed=v.get('seed', 0),
-                      fingerprint=v.get('fingerprint'), label=f'{ev} {split}', **common)
-    return train, val
+    return CuratedSpec(split=split, query=vq, max_samples=v.get('max_samples'), seed=v.get('seed', 0),
+                       fingerprint=v.get('fingerprint'), label=f"{ev if 'query' not in v else 'query'} {split}",
+                       **common)
 
 
 # ----------------------------------------------------------------------------------------------------------------------

@@ -54,6 +54,8 @@ train_sources:
 
   # Supplementary sources. A val path is optional: if given, the source is validated every epoch (source_results.txt,
   # TensorBoard metrics_source/<name>/) to watch for forgetting, never used for best.pt. Remove it to save time.
+  # test: (any source, optional): tested once after training on best.pt, written to final_test.txt (reporting only;
+  # a failure there never fails the run). E.g. test: /data/camA/images/test
   - name: camA
     path: /data/camA/images/train
     val: /data/camA/images/val
@@ -105,6 +107,7 @@ train_sources:
   #   share: 0.10                                                # optional: its own share, the other simulated
   #   share_final: 0.05                                          #   sources share --sim-share; share_final: fade to
   #   val: {split: val, eval_variant: dedup_noleak, max_samples: 5000}   # optional, reported only
+  #   test: {eval_variant: dedup_noleak}                         # optional: the test split, once after training
 
 # --- Weight schedule (optional) ----------------------------------------------------------------------------------------
 # The weights above apply from the start. Front-loaded: broad mix first so the large sources are covered, then shift

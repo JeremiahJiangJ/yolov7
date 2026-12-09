@@ -81,18 +81,29 @@ def test_curated_pretrain_then_transfer_head_finetune(data, curated):
     pre = {'nc': 6, 'names': ['vehicle', 'b', 'c', 'd', 'e', 'f'], 'resize': 'native', 'epoch_size': 12,
            'train_sources': [{'name': 'open', 'type': 'curated', 'root': curated, 'variant': 'dedup',
                               'modality': 'rgb', 'weight': 100, 'target': True, 'simulated': True,
-                              'val': {'max_samples': 3}},
-                             {'name': 'camA', 'path': a, 'val': a, 'weight': 0}]}
+                              'val': {'max_samples': 3}, 'test': True},
+                             {'name': 'camA', 'path': a, 'val': a, 'weight': 0, 'test': a},
+                             {'name': 'broken', 'path': a, 'weight': 0, 'test': str(root / 'no_such_dir')}]}
     p = root / 'pre.yaml'
     p.write_text(yaml.safe_dump(pre))
     run, log = train(root, p, 'pre')
     assert 'curated: 11 samples' in log
     assert 'camA' in (run / 'source_results.txt').read_text()  # weight 0: never sampled, val still reported
+    final = (run / 'final_test.txt').read_text()  # after training, on best.pt; a failing test set does not fail it
+    rows = {ln.split()[0]: ln.split()[1:] for ln in final.splitlines()[2:5]}
+    assert rows['open'][:2] == ['3', '6'] and rows['camA'][0] == '8' and rows['broken'][0] == 'FAILED:', final
+    assert 'dedup_noleak test' in final and 'final_test' not in (run / 'results.txt').read_text()
+    assert len((run / 'results.txt').read_text().splitlines()) == 2  # the 2 epochs only
     r = subprocess.run([sys.executable, 'test.py', '--weights', str(run / 'weights' / 'last.pt'), '--data', str(p),
                         '--img-size', '160', '--batch-size', '4', '--device', 'cpu', '--task', 'val', '--source',
                         'open', '--project', str(root / 'runs'), '--name', 'test_open', '--exist-ok'],
                        capture_output=True, text=True, cwd=ROOT, timeout=600)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    r = subprocess.run([sys.executable, 'test.py', '--weights', str(run / 'weights' / 'last.pt'), '--data', str(p),
+                        '--img-size', '160', '--batch-size', '4', '--device', 'cpu', '--task', 'test', '--source',
+                        'open', '--project', str(root / 'runs'), '--name', 'test_open_t', '--exist-ok'],
+                       capture_output=True, text=True, cwd=ROOT, timeout=600)
+    assert r.returncode == 0 and 'dedup_noleak test' in r.stdout + r.stderr, r.stdout[-3000:] + r.stderr[-3000:]
     ft = {'nc': 1, 'names': ['o'], 'train': a, 'val': a}
     f = root / 'ft.yaml'
     f.write_text(yaml.safe_dump(ft))

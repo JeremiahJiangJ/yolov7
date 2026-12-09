@@ -35,6 +35,7 @@ train_sources:
     weight: 100
     simulated: true
     val: {split: val, eval_variant: dedup_noleak} # the whole val split (no max_samples) for model selection
+    test: {eval_variant: dedup_noleak}            # the test split, once on best.pt after training (final_test.txt)
 
   # Your cameras, weight 0: never trained on here, but validated every epoch (source_results.txt) to see how the
   # pretraining transfers. Remove to save validation time.
@@ -43,3 +44,4 @@ train_sources:
     val: /data/camA/images/val
     label_folder: labels
     weight: 0
+    # test: /data/camA/images/test                # optional: also in final_test.txt

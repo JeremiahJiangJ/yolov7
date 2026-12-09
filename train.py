@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -43,6 +44,43 @@ from utils.torch_utils import ModelEMA, select_device, intersect_dicts, torch_di
 from utils.wandb_logging.wandb_utils import WandbLogger, check_wandb_resume
 
 logger = logging.getLogger(__name__)
+
+
+def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, hyp, device):
+    """After training: test `weights` (best.pt, else last.pt) on every source's test: set and write final_test.txt.
+    Reporting only: never fitness, results.txt or best.pt. Each source is tested on its own; a failure is logged
+    and written to final_test.txt, never raised, so a finished run is not lost."""
+    import traceback
+    f = save_dir / 'final_test.txt'
+    lines = [f'final test of {weights} (reporting only: not used for fitness, results.txt or best.pt)',
+             ('%14s' + '%9s' * 2 + '%12s' * 4) % ('source', 'images', 'labels', 'P', 'R', 'mAP@.5', 'mAP@.5:.95')]
+    notes = []
+    try:
+        model = attempt_load(weights, map_location=device)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f'final test: could not load {weights}: {e}')
+        f.write_text('\n'.join(lines[:1] + [f'FAILED to load the model: {e!r}']) + '\n')
+        return
+    for src in mixed.sources:
+        if not src.test:
+            continue
+        try:
+            loader = create_val_dataloader(src, imgsz, batch_size, gs, opt, hyp=hyp, workers=opt.workers,
+                                           prefix=colorstr(f'test[{src.name}]: '), kind='test')
+            r = test.test(data_dict, batch_size=batch_size, imgsz=imgsz, model=model,
+                          single_cls=opt.single_cls, dataloader=loader, save_dir=save_dir, verbose=False,
+                          plots=False, v5_metric=opt.v5_metric)[0]
+            labels = sum(len(x) for x in loader.dataset.labels)
+            lines.append(('%14s' + '%9d' * 2 + '%12.4g' * 4) % (src.name, len(loader.dataset), labels, *r[:4]))
+            sel = getattr(loader.dataset, 'selection', None)
+            notes.append(f'{src.name}: ' + (sel.summary() if sel is not None else str(src.test)))
+        except Exception as e:  # noqa: BLE001 (a failed test must not fail a finished run)
+            logger.warning(f'final test of {src.name} failed (the run itself is complete): {e}\n'
+                           f'{traceback.format_exc()}')
+            msg = ' '.join(re.sub(r'\x1b\[[0-9;]*m', '', str(e)).split())  # one line, no terminal colours
+            lines.append('%14s  FAILED: %s: %s' % (src.name, type(e).__name__, msg))
+    f.write_text('\n'.join(lines + [''] + notes) + '\n')
+    logger.info(colorstr('final test: ') + f'\n' + '\n'.join(lines) + f'\nwritten to {f}')
 
 
 def train(hyp, opt, device, tb_writer=None):
@@ -709,6 +747,10 @@ def train(hyp, opt, device, tb_writer=None):
         for f in last, best:
             if f.exists():
                 strip_optimizer(f)  # strip optimizers
+
+        # Final test (sources with test:): once, on the final model, reported in final_test.txt only
+        if mixed and any(src.test for src in mixed.sources) and not opt.evolve:
+            final_test(mixed, data_dict, final, save_dir, imgsz_test, batch_size * 2, gs, opt, hyp, device)
         if opt.bucket:
             os.system(f'gsutil cp {final} gs://{opt.bucket}/weights')  # upload
         if wandb_logger.wandb and not opt.evolve:  # Log the stripped model
