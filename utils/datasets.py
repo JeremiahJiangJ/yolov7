@@ -109,7 +109,8 @@ def delete_label_caches_at_exit():
 def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=False, cache=False, pad=0.0, rect=False,
                       rank=-1, world_size=1, workers=8, image_weights=False, quad=False, prefix='', cache_path=None,
                       label_folder_name=DEFAULT_LABEL_FOLDER, seed=None, resize='fit', fg_crop_prob=0.5,
-                      mosaic_max_cells=6, invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0):
+                      mosaic_max_cells=6, invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0,
+                      jpeg_prob=0.0, jpeg_quality=None):
     # seed: if not None, seed the sampler, dataloader generator and workers for reproducible data loading
     # Make sure only the first process in DDP process the dataset first, and the following others can use the cache
     with torch_distributed_zero_first(rank):
@@ -131,7 +132,9 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
                                       invert_prob=invert_prob,
                                       invert_border=invert_border,
                                       invert_all=invert_all,
-                                      gray_prob=gray_prob)
+                                      gray_prob=gray_prob,
+                                      jpeg_prob=jpeg_prob,
+                                      jpeg_quality=jpeg_quality)
     dataloader = build_dataloader(dataset, batch_size, rank=rank, world_size=world_size, workers=workers,
                                   image_weights=image_weights, quad=quad, seed=seed)
     return dataloader, dataset
@@ -478,7 +481,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
     def __init__(self, path, img_size=640, batch_size=16, augment=False, hyp=None, rect=False, image_weights=False,
                  cache_images=False, single_cls=False, stride=32, pad=0.0, prefix='', cache_path=None,
                  label_folder_name=DEFAULT_LABEL_FOLDER, resize='fit', fg_crop_prob=0.5, mosaic_max_cells=6,
-                 invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0):
+                 invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0, jpeg_prob=0.0, jpeg_quality=None):
         self.img_size = img_size
         self.label_folder_name = label_folder_name
         self.resize = parse_resize(resize)  # see parse_resize()
@@ -497,9 +500,14 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         # gray_prob 1: every frame, in validation too (fractions apply only with augment)
         self.gray_prob = float(gray_prob or 0)
         assert 0 <= self.gray_prob <= 1, f'to_gray must be in [0, 1], got {gray_prob}'
+        # JPEG compression: re-encode training frames with probability jpeg_prob at a random quality in jpeg_quality
+        # (see parse_jpeg()); training only
+        self.jpeg_prob, self.jpeg_quality = parse_jpeg(jpeg_prob, jpeg_quality)
         if augment and (self.gray_prob or self.invert_prob):
             logger.info(f'{prefix}to_gray {self.gray_prob:g}, px_inversion_prob {self.invert_prob:g}'
                         f' (border top, bottom, left, right: {self.invert_border})')
+        if augment and self.jpeg_prob:
+            logger.info(f'{prefix}jpeg_prob {self.jpeg_prob:g}, jpeg_quality {list(self.jpeg_quality)}')
         # Usage counters in shared memory (dataloader workers update them, the training loop reads them)
         self.stats = torch.zeros(STAT_ROWS, 4, dtype=torch.int64).share_memory_()
         self.augment = augment
@@ -913,7 +921,8 @@ def _partner(self):
 def load_image(self, index):
     # loads 1 image from dataset, returns img, original hw, resized hw. Then, in this order: with to_gray (gray_prob:
     # training, or 1 = always) converted to gray (3 equal channels); with px_inversion_prob (training) or invert_all
-    # (testing), inverted inside its inversion border (see invert_region())
+    # (testing), inverted inside its inversion border (see invert_region()); with jpeg_prob (training), JPEG
+    # re-encoded at a random quality (see jpeg_compress())
     if hasattr(self, 'stats'):
         self.stats_row()[STAT_IMAGES] += 1
     img, hw0, hw = _load_image(self, index)
@@ -923,7 +932,35 @@ def load_image(self, index):
     if getattr(self, 'invert_all', False) or \
             (self.augment and getattr(self, 'invert_prob', 0) > 0 and random.random() < self.invert_prob):
         img = invert_region(img, self.invert_border, hw0)
+    p = getattr(self, 'jpeg_prob', 0)
+    if self.augment and p > 0 and random.random() < p:
+        img = jpeg_compress(img, random.randint(*self.jpeg_quality))
     return img, hw0, hw
+
+
+def jpeg_compress(img, quality):
+    """img (BGR uint8) JPEG-encoded at quality (1-100) and decoded again: blocking, ringing and colour bleeding as a
+    camera or video link compressing its frames would give. Returns a new array."""
+    ok, buf = cv2.imencode('.jpg', np.ascontiguousarray(img), [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    assert ok, 'JPEG encoding failed'
+    return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+
+
+JPEG_QUALITY = (30, 95)  # default jpeg_quality range
+
+
+def parse_jpeg(prob, quality=None):
+    """Validated (jpeg_prob, (low, high)): quality is [low, high] (a random integer quality in that range per frame,
+    1 = worst, 100 = best) or one number; None: JPEG_QUALITY."""
+    prob = float(prob or 0)
+    assert 0 <= prob <= 1, f'jpeg_prob must be in [0, 1], got {prob}'
+    q = JPEG_QUALITY if quality is None else quality
+    q = (q, q) if isinstance(q, (int, float)) else tuple(q)
+    assert len(q) == 2 and all(float(x) == int(x) for x in q), \
+        f'jpeg_quality must be [low, high] or one integer, got {quality}'
+    lo, hi = int(q[0]), int(q[1])
+    assert 1 <= lo <= hi <= 100, f'jpeg_quality must satisfy 1 <= low <= high <= 100, got {quality}'
+    return prob, (lo, hi)
 
 
 def invert_region(img, border, hw0):

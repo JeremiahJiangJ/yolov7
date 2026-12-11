@@ -51,8 +51,9 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | Weights for a generalist / fine-tuning mix | `tools/propose_weights.py --purpose ...` | [8](#proposing-weights-toolspropose_weightspy) |
 | Rare classes | `tools/class_audit.py`, then `repeat_factor_threshold:` in the data yaml, `--freq-groups` to evaluate | [10](#10-repeat-factor-sampling), [13](#13-tools-scripts-and-example-configs) |
 | A bigger model to guide tiny | `--teacher yolov7.pt` | [11](#11-knowledge-distillation) |
-| IR white-hot and black-hot | `px_inversion_prob:` + `inversion_border:` in the data yaml, `test.py --invert` | [12](#12-ir-polarity-inversion-and-grayscale) |
-| RGB data supplementing IR | `to_gray: 1.0` on the RGB source | [12](#12-ir-polarity-inversion-and-grayscale) |
+| IR white-hot and black-hot | `px_inversion_prob:` + `inversion_border:` in the data yaml, `test.py --invert` | [12](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) |
+| RGB data supplementing IR | `to_gray: 1.0` on the RGB source | [12](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) |
+| Compressed camera / video-link frames, clean training data | `jpeg_prob:` + `jpeg_quality:` on the clean sources | [12](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) |
 | Curated open-source vehicles (the data curation repo) | a `type: curated` source | [8](#curated-open-source-data-type-curated) |
 | Start from a model with other classes | `--transfer-head`, `--class-map OLD=NEW` | [7](#7-training-recipe-options) |
 
@@ -71,7 +72,7 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | 9 | [Native-scale loading and augmentation](#9-native-scale-loading-and-augmentation) | `resize:` in the data yaml, `scale_min` / `scale_max` in the hyp | `utils/datasets.py`, `utils/autoanchor.py` |
 | 10 | [Repeat-factor sampling for rare classes](#10-repeat-factor-sampling) | `repeat_factor_threshold:` in the data yaml | `utils/mixed_data.py`, `utils/datasets.py` |
 | 11 | [Knowledge distillation](#11-knowledge-distillation) | `--teacher`, `--distill-weight` | `utils/distill.py`, `train.py`, `train_aux.py` |
-| 12 | [IR polarity inversion and grayscale](#12-ir-polarity-inversion-and-grayscale) | `px_inversion_prob:` + `inversion_border:`, `to_gray:` in the data yaml; `test.py --invert` | `utils/datasets.py`, `utils/mixed_data.py`, `test.py` |
+| 12 | [IR polarity inversion, grayscale and JPEG compression](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) | `px_inversion_prob:` + `inversion_border:`, `to_gray:`, `jpeg_prob:` + `jpeg_quality:` in the data yaml; `test.py --invert` | `utils/datasets.py`, `utils/mixed_data.py`, `test.py` |
 | 13 | [Tools, scripts and example configs](#13-tools-scripts-and-example-configs) | | `tools/class_audit.py`, `tools/propose_weights.py`, `scripts/`, `data/mixed/` |
 
 Also: [Behaviour changes without new flags](#behaviour-changes-without-new-flags), [What was tested](#what-was-tested),
@@ -353,6 +354,8 @@ Per-source keys (most can also be set at the top level as the default for every 
 | `px_inversion_prob` | top-level, else 0 (off) | IR polarity: chance a training frame is inverted (255 - value: white-hot <-> black-hot) inside its `inversion_border` (section 12) |
 | `inversion_border` | top-level, else none | `{top: .., bottom: .., left: .., right: ..}`: border width in pixels of the original frame that inversion leaves alone (an IR camera's black border; all 0 if there is none). Required when `px_inversion_prob` > 0 |
 | `to_gray` | top-level, else 0 (off) | chance a training frame is converted to gray (3 equal channels), e.g. `1.0` for RGB frames supplementing IR. `1.0` also converts the source's val frames (section 12) |
+| `jpeg_prob` | top-level, else 0 (off) | chance a training frame is JPEG re-encoded, at a random quality in `jpeg_quality`, e.g. clean synthetic or open-source frames when the cameras compress theirs (section 12). Validation is never compressed |
+| `jpeg_quality` | top-level, else `[30, 95]` | `[low, high]`: the quality (1 worst - 100 best) is drawn uniformly from this range per frame; one number for a fixed quality |
 | `label_folder` | top-level, else `--label-folder-name` | label folder next to `images` |
 | `cache_images` | target: `--cache-images`, others: off | cache this source's images in RAM |
 | `simulated` | `false` | marks a simulated (synthetic) source for `tools/propose_weights.py` (fixed share, never the target); training ignores it |
@@ -749,11 +752,12 @@ then `--img-size` must be a multiple of 64).
 
 ---
 
-## 12. IR polarity inversion and grayscale
+## 12. IR polarity inversion, grayscale and JPEG compression
 
 **Purpose.** IR cameras record white-hot or black-hot, and a dataset is often skewed to one polarity. Inverting
 frames during training teaches both. RGB frames can supplement scarce IR data once colour, a signal IR does not have,
-is removed.
+is removed. Cameras and video links often deliver JPEG / video-compressed frames, while synthetic or curated training
+data is clean; compressing those sources' frames during training closes that gap.
 
 **Usage** (data yaml: per source, or top-level as the default for every source; a stock `train:` / `val:` yaml takes
 the top-level keys too):
@@ -763,6 +767,8 @@ the top-level keys too):
 | `px_inversion_prob` | 0 | chance a training frame is inverted: 255 - value, inside the frame minus its `inversion_border` |
 | `inversion_border` | none | `{top, bottom, left, right}` in pixels of the original frame, left un-inverted (an IR camera's black border, which is not exactly 0 and would turn white). **Required** when `px_inversion_prob` > 0 (all 0 if there is no border); missing or misspelt keys stop training with an error naming the source |
 | `to_gray` | 0 | chance a training frame is converted to gray (3 equal channels); `1.0` also converts the source's val frames |
+| `jpeg_prob` | 0 | chance a training frame is JPEG re-encoded (encoded and decoded again with OpenCV): blocking, ringing and colour bleeding |
+| `jpeg_quality` | `[30, 95]` | `[low, high]` quality range (1 worst - 100 best), a random integer quality per frame; one number for a fixed quality |
 
 ```yaml
 train_sources:
@@ -777,31 +783,47 @@ train_sources:
     path: /data/rgb/images/train
     weight: 40
     to_gray: 1.0
+  - name: sim                # clean rendered frames; the cameras' video link compresses theirs
+    path: /data/sim/images/train
+    weight: 10
+    jpeg_prob: 0.5
+    jpeg_quality: [25, 80]
 ```
 
 - Measure the border once per camera: the widest dark band on each side, rounded up a few pixels. A band left
   inverted becomes a bright frame edge the model can learn as a cue. The border is given in original pixels and
   scaled with `resize`.
-- Both act per frame when it is loaded, before mosaic and the other augmentations, also during `--close-mosaic`; gray
-  first, then inversion. The HSV augmentation keeps gray frames gray.
+- All act per frame when it is loaded, before mosaic and the other augmentations, also during `--close-mosaic`: gray
+  first, then inversion, then JPEG (the order a camera works in: sensor, then encoder). The HSV augmentation keeps gray
+  frames gray.
+- JPEG is applied to the frame as loaded, i.e. at its native size with `resize: native`, at the resized size with
+  `fit` or a factor. Mosaic and zoom come after it, so artefacts are scaled with the frame, as when a compressed frame
+  is resized for the model.
+- Use it to match training data to how the deployed cameras deliver frames: set it on clean sources (synthetic,
+  lossless or high-quality open-source data) and pick `jpeg_quality` around what the cameras or video link produce.
+  On sources that are already compressed, recompressing adds little, so leave it off there.
+- Cost: an encode and decode per affected frame, about 2 ms at 640 x 640, 5 ms at 1024 x 1024 and 19 ms at
+  1920 x 1920 per CPU core.
 - Validation sees the frames as recorded (gray when `to_gray: 1`). `test.py --invert` tests the other polarity: every
   val frame inverted inside its border (the border must be set). Run `test.py` with and without `--invert` to check
   that both polarities are detected.
 - Inversion is meant for IR; on a grayed RGB source it gives "negative" images that look like neither polarity, so
   leave it off there unless an experiment shows it helps.
-- The start-up log shows each source's settings (`to_gray ..., px_inversion_prob ... (border ...)`).
+- The start-up log shows each source's settings (`to_gray ..., px_inversion_prob ... (border ...)`, `jpeg_prob ...,
+  jpeg_quality [..]`).
 
 **Implementation.**
 - `utils/datasets.py: load_image` (the one place every training path loads a frame: mosaic, native-scale crops,
   mixup, paste-in, close-mosaic) converts to gray, then inverts, on a copy, so RAM-cached images stay as recorded.
-  `_load_image` is the former body; image caching uses it.
+  `_load_image` is the former body; image caching uses it. It then JPEG-compresses with `jpeg_compress` (OpenCV
+  `imencode` / `imdecode`); `parse_jpeg` validates `jpeg_prob` and `jpeg_quality` (also at start-up, per source).
 - `invert_region` scales the border from original pixels to the loaded size (`resize: fit` or a factor).
   `parse_inversion` validates probability and border; `MixedConfig` calls it at start-up so a bad source fails before
   any data is loaded.
 - Augmentation draws use Python's `random`, seeded like the other augmentations, so seeded runs stay
   reproducible; with both keys at 0 no random number is drawn and stock runs are unchanged.
 - In validation (`augment=False`) a fraction is ignored: frames are gray only with `to_gray: 1` and inverted only with
-  `--invert` (`invert_all`).
+  `--invert` (`invert_all`). JPEG compression is training only.
 
 **Checked** through the full training pipeline (mosaic, crops, zoom), every frame inverted, synthetic IR frames with
 a noisy dark border: 0.00% of sample pixels came from an inverted border with `inversion_border` set (native, `fit`

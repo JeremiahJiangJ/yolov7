@@ -36,6 +36,8 @@ label_folder: labels    # /dir/images/x.jpg -> /dir/<label_folder>/x.txt
 # Off unless set (here or per source):
 # repeat_factor_threshold: 0.01  # rare classes: boost frames with classes in < 1% of the source's frames (section 10)
 # to_gray: 1.0                   # chance a training frame is converted to gray (section 12)
+# jpeg_prob: 0.5                 # chance a training frame is JPEG re-encoded (section 12)
+# jpeg_quality: [30, 95]         # quality range drawn per frame (1 worst - 100 best); one number for a fixed quality
 # px_inversion_prob: 0.5         # IR: chance a training frame is inverted; needs inversion_border (section 12)
 # inversion_border: {top: 0, bottom: 0, left: 0, right: 0}   # border px left un-inverted (original frame)
 
@@ -90,6 +92,8 @@ train_sources:
   #   path: /data/sim/images/train
   #   weight: 15                                                 # simulated: a fixed share, not sized by frame count
   #   simulated: true                                            # read by tools/propose_weights.py; training ignores it
+  #   jpeg_prob: 0.5                                             # clean rendered frames: chance a frame is JPEG re-encoded
+  #   jpeg_quality: [25, 80]                                     # quality range, like the cameras' video link
   #   share: 0.15                                                # optional: this source's own fixed share (propose_weights)
 
   # Curated open-source data read in place from the data curation repo's curated_dataset/ folder (README.md,

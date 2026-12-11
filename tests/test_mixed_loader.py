@@ -225,3 +225,29 @@ def test_repeat_factor_stream_repeats_rare_frames():
     a_frames = [i for i, _ in s.draw(0) + s.draw(1) + s.draw(2) if i < 30]
     c = np.bincount(a_frames, minlength=30)
     assert c[0] >= 2.5 * c[1:].mean()
+
+
+def test_jpeg_settings_per_source_with_top_level_default(sources):
+    d = mixed_yaml(sources, jpeg_prob=0.3)
+    d['train_sources'][1].update(jpeg_prob=1.0, jpeg_quality=[20, 40])
+    d['train_sources'][2].update(jpeg_quality=50)
+    cfg = MixedConfig(d)
+    assert [(s.jpeg_prob, s.jpeg_quality) for s in cfg.sources] == [(0.3, (30, 95)), (1.0, (20, 40)), (0.3, (50, 50))]
+    for bad in ({'jpeg_prob': 1.5}, {'jpeg_quality': [60, 40]}, {'jpeg_quality': [0, 40]}, {'jpeg_quality': [1, 2, 3]}):
+        d = mixed_yaml(sources)
+        d['train_sources'][1].update(bad)
+        with pytest.raises(AssertionError, match='train_sources "B": jpeg_'):
+            MixedConfig(d)
+
+
+def test_jpeg_compression_only_in_training_and_only_where_set(sources, hyp):
+    from utils.datasets import LoadImagesAndLabels, jpeg_compress, load_image
+    plain = LoadImagesAndLabels(sources['A'], 640, 4, augment=True, hyp=hyp, resize='native')
+    jpeg = LoadImagesAndLabels(sources['A'], 640, 4, augment=True, hyp=hyp, resize='native', jpeg_prob=1.0,
+                               jpeg_quality=[10, 10])
+    val = LoadImagesAndLabels(sources['A'], 640, 4, augment=False, hyp=hyp, resize='native', jpeg_prob=1.0)
+    a, b, c = load_image(plain, 0)[0], load_image(jpeg, 0)[0], load_image(val, 0)[0]
+    assert np.array_equal(a, c)  # validation never compressed
+    assert b.shape == a.shape and b.dtype == np.uint8 and not np.array_equal(a, b)
+    assert np.array_equal(b, jpeg_compress(a, 10))  # quality 10, exactly the re-encoded frame
+    assert np.abs(jpeg_compress(a, 95).astype(int) - a).mean() < np.abs(b.astype(int) - a).mean()
