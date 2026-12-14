@@ -23,6 +23,7 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
 import test  # import test.py to get mAP after each epoch
+import utils.datasets as datasets_module
 from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
@@ -83,7 +84,23 @@ def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, 
     logger.info(colorstr('final test: ') + f'\n' + '\n'.join(lines) + f'\nwritten to {f}')
 
 
+def loader_report(t_wait, t_epoch, n_img, workers):
+    """One log line: how long the epoch's training loop waited for batches (the GPU idles then), the throughput the
+    data loader gave and the one the GPU alone could reach, and the workers that would keep up if data loading scales
+    with workers (it does until the CPUs or the storage run out)."""
+    t_gpu = max(t_epoch - t_wait, 1e-9)
+    s = (f'data loader: waited {t_wait:.0f}s of {t_epoch:.0f}s ({100 * t_wait / max(t_epoch, 1e-9):.0f}%), '
+         f'{n_img / max(t_epoch, 1e-9):.0f} img/s with {workers} workers, the GPU alone could take '
+         f'{n_img / t_gpu:.0f} img/s')
+    if t_wait > 0.2 * t_epoch and workers:
+        need = math.ceil(workers * t_epoch / t_gpu)
+        s += (f'. DATA LOADING IS THE BOTTLENECK: about {need} workers (and as many CPUs) would keep up; or make samples '
+              f'cheaper (--cache-images, lower mosaic_max_cells / mixup / paste_in / jpeg_prob, smaller source images)')
+    return s
+
+
 def train(hyp, opt, device, tb_writer=None):
+    datasets_module.FAST_DECODE = not getattr(opt, 'full_decode', False)  # before any dataset exists
     logger.info(colorstr('hyperparameters: ') + ', '.join(f'{k}={v}' for k, v in hyp.items()))
     save_dir, epochs, batch_size, total_batch_size, weights, rank, freeze = \
         Path(opt.save_dir), opt.epochs, opt.batch_size, opt.total_batch_size, opt.weights, opt.global_rank, opt.freeze
@@ -489,7 +506,11 @@ def train(hyp, opt, device, tb_writer=None):
         if rank in [-1, 0]:
             pbar = tqdm(pbar, total=nb)  # progress bar
         optimizer.zero_grad()
+        t_wait, n_img, t_epoch = 0.0, 0, time.perf_counter()  # time spent waiting for the data loader, see below
+        t_batch = t_epoch
         for i, (imgs, targets, paths, _) in pbar:  # batch -------------------------------------------------------------
+            t_wait += time.perf_counter() - t_batch  # the GPU idles while the training loop waits for a batch
+            n_img += imgs.shape[0]
             if not opt.quad:  # per-source usage (quad batches merge images)
                 n_obj = np.bincount(targets[:, 0].long().numpy(), minlength=len(paths))
                 for j, f in enumerate(paths):
@@ -554,6 +575,7 @@ def train(hyp, opt, device, tb_writer=None):
                 s = ('%10s' * 2 + '%10.4g' * 6) % (
                     '%g/%g' % (epoch, epochs - 1), mem, *mloss, targets.shape[0], imgs.shape[-1])
                 pbar.set_description(s)
+                pbar.set_postfix_str(f'data wait {100 * t_wait / max(time.perf_counter() - t_epoch, 1e-9):.0f}%')
 
                 # Plot
                 if plots and ni < 10:
@@ -566,8 +588,14 @@ def train(hyp, opt, device, tb_writer=None):
                     wandb_logger.log({"Mosaics": [wandb_logger.wandb.Image(str(x), caption=x.name) for x in
                                                   save_dir.glob('train*.jpg') if x.exists()]})
 
+            t_batch = time.perf_counter()
             # end batch ------------------------------------------------------------------------------------------------
         # end epoch ----------------------------------------------------------------------------------------------------
+
+        if rank in [-1, 0]:  # data loading bottleneck report (this process; the loss printout syncs the GPU each batch)
+            logger.info(loader_report(t_wait, time.perf_counter() - t_epoch, n_img, dataloader.num_workers))
+            if tb_writer:
+                tb_writer.add_scalar('train/data_wait_frac', t_wait / max(time.perf_counter() - t_epoch, 1e-9), epoch)
 
         if rank in [-1, 0]:  # what the data loader actually used this epoch (this process's workers in DDP)
             usage_now = usage_totals(dataset)
@@ -797,7 +825,11 @@ if __name__ == '__main__':
     parser.add_argument('--adam', action='store_true', help='use torch.optim.AdamW() optimizer')
     parser.add_argument('--sync-bn', action='store_true', help='use SyncBatchNorm, only available in DDP mode')
     parser.add_argument('--local_rank', type=int, default=-1, help='DDP parameter, do not modify')
-    parser.add_argument('--workers', type=int, default=8, help='maximum number of dataloader workers')
+    parser.add_argument('--workers', type=int, default=8,
+                        help='maximum number of dataloader workers per GPU process; -1: all CPUs available to it')
+    parser.add_argument('--full-decode', action='store_true',
+                        help='decode training JPEGs at full size before shrinking them (slower; default: libjpeg '
+                             'decodes frames shrunk 2x or more at 1/2, 1/4 or 1/8 size, see utils.datasets.FAST_DECODE)')
     parser.add_argument('--project', default='runs/train', help='save to project/name')
     parser.add_argument('--entity', default=None, help='W&B entity')
     parser.add_argument('--name', default='exp', help='save to project/name')

@@ -140,11 +140,30 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
     return dataloader, dataset
 
 
+def usable_cpus():
+    """CPUs this process may run on: the scheduler affinity (a SLURM / container CPU allotment), not os.cpu_count(),
+    which counts every CPU of the node even when the job only got a few of them."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:  # not on Linux
+        return os.cpu_count() or 1
+
+
+def num_workers(workers, batch_size, world_size=1):
+    """Dataloader workers per process: `workers`, or with workers < 0 (--workers -1) every usable CPU of this
+    process's share of the node (one left for the training process itself); never more than the CPUs available per
+    process, nor more than the batch size."""
+    per_rank = max(usable_cpus() // max(world_size, 1), 1)
+    if workers < 0:
+        workers = max(per_rank - 1, 1)
+    return min([per_rank, batch_size if batch_size > 1 else 0, workers])
+
+
 def build_dataloader(dataset, batch_size, rank=-1, world_size=1, workers=8, image_weights=False, quad=False,
                      seed=None):
     # DataLoader for an existing dataset, i.e. to restart workers after changing dataset attributes
     batch_size = min(batch_size, len(dataset))
-    nw = min([os.cpu_count() // world_size, batch_size if batch_size > 1 else 0, workers])  # number of workers
+    nw = num_workers(workers, batch_size, world_size)
     seed_kwargs = {}
     if seed is not None:
         # https://pytorch.org/docs/stable/notes/randomness.html#dataloader
@@ -468,7 +487,7 @@ def scale_range(hyp):
 # LoadImagesAndLabels.stats columns: training samples built, images used (incl. mosaic / mixup / paste-in partners),
 # labels in the returned samples, labels dropped because augmentation shrank them below 2 px
 STAT_SAMPLES, STAT_IMAGES, STAT_LABELS, STAT_TOO_SMALL = range(4)
-STAT_ROWS = 129  # one per dataloader worker (+ main process), so concurrent workers never write the same counter
+STAT_ROWS = 513  # one per dataloader worker (+ main process), so concurrent workers never write the same counter
 
 
 def img2label_paths(img_paths, label_folder_name=DEFAULT_LABEL_FOLDER):
@@ -511,6 +530,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         # Usage counters in shared memory (dataloader workers update them, the training loop reads them)
         self.stats = torch.zeros(STAT_ROWS, 4, dtype=torch.int64).share_memory_()
         self.augment = augment
+        self.fast_decode = FAST_DECODE  # see FAST_DECODE (an attribute, so spawned workers get it too)
         self.hyp = hyp
         self.image_weights = image_weights
         self.rect = False if image_weights else rect
@@ -993,15 +1013,52 @@ def parse_inversion(prob, border, what='px_inversion_prob'):
     return prob, vals
 
 
+# Training images shrunk at least 2x on loading are decoded by libjpeg at 1/2, 1/4 or 1/8 size (DCT scaling): several
+# times faster than decoding every pixel and resizing afterwards, the main CPU cost of data loading for frames much
+# larger than --img-size (e.g. 1080p frames at 640). Pixels differ slightly from a full decode + INTER_LINEAR resize
+# (the reduced decode averages, i.e. anti-aliases, a little better). Validation / testing always decode fully.
+# train.py --full-decode sets this to False before any dataset exists (datasets copy it, so workers see it).
+FAST_DECODE = True
+_REDUCED_FLAGS = ((8, cv2.IMREAD_REDUCED_COLOR_8), (4, cv2.IMREAD_REDUCED_COLOR_4), (2, cv2.IMREAD_REDUCED_COLOR_2))
+
+
+def _read_reduced(self, index):
+    """For a training image shrunk by at least 2x on loading: (BGR image decoded at the largest 1/2^k size still at least
+    the final size, (h0, w0)) for JPEG files, or None (then read it fully). Only for plain image files
+    (LoadImagesAndLabels.read_image; subclasses reading windows or other storage decode as usual)."""
+    if not (getattr(self, 'fast_decode', False) and self.augment) or \
+            type(self).read_image is not LoadImagesAndLabels.read_image:
+        return None
+    w0, h0 = (int(x) for x in self.shapes[index])  # size of the full frame (label cache)
+    r = self.img_size / max(w0, h0, 1) if self.resize == 'fit' else self.scale  # as _load_image() will resize
+    path = self.img_files[index]
+    if not path.lower().endswith(('.jpg', '.jpeg')):
+        return None
+    k, flag = next(((k, f) for k, f in _REDUCED_FLAGS if k * r <= 1), (1, None))
+    if flag is None:
+        return None
+    img = cv2.imread(path, flag)  # BGR, ceil(size / k) per axis, EXIF orientation applied like cv2.imread()
+    if img is None:
+        return None
+    if abs(img.shape[0] * k - h0) >= k or abs(img.shape[1] * k - w0) >= k:
+        return None  # orientation / size not as cached: decode fully, as before
+    return img, (h0, w0)
+
+
 def _load_image(self, index):
     img = self.imgs[index]
     if img is None:  # not cached
-        img = self.read_image(index)  # BGR
-        h0, w0 = img.shape[:2]  # orig hw
+        reduced = _read_reduced(self, index)
+        if reduced is not None:
+            img, (h0, w0) = reduced
+        else:
+            img = self.read_image(index)  # BGR
+            h0, w0 = img.shape[:2]  # orig hw
         r = self.img_size / max(h0, w0) if self.resize == 'fit' else self.scale  # resize image to img_size
-        if r != 1:  # always resize down, only resize up if training with augmentation
+        size = (int(w0 * r), int(h0 * r))
+        if r != 1 and size != (img.shape[1], img.shape[0]):  # always resize down, only resize up if training with augmentation
             interp = cv2.INTER_AREA if r < 1 and not self.augment else cv2.INTER_LINEAR
-            img = cv2.resize(img, (int(w0 * r), int(h0 * r)), interpolation=interp)
+            img = cv2.resize(img, size, interpolation=interp)
         return img, (h0, w0), img.shape[:2]  # img, hw_original, hw_resized
     else:
         return self.imgs[index], self.img_hw0[index], self.img_hw[index]  # img, hw_original, hw_resized

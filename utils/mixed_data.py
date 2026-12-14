@@ -35,7 +35,7 @@ from torch.utils.data import Dataset, Sampler
 
 from utils.datasets import STAT_SAMPLES, STAT_IMAGES, STAT_LABELS
 from utils.datasets import LoadImagesAndLabels, InfiniteDataLoader, DEFAULT_LABEL_FOLDER, parse_resize, parse_inversion, \
-    parse_jpeg, create_dataloader
+    parse_jpeg, create_dataloader, num_workers
 from utils.torch_utils import torch_distributed_zero_first
 
 logger = logging.getLogger(__name__)
@@ -590,7 +590,7 @@ def create_mixed_dataloader(cfg, imgsz, batch_size, stride, opt, hyp=None, cache
         logger.info(f'{prefix}mixed sources: {s}')  # the sampler logs the per-source mix
 
     batch_size = min(batch_size, len(sampler))
-    nw = min([(os.cpu_count() or 1) // world_size, batch_size if batch_size > 1 else 0, workers])
+    nw = num_workers(workers, batch_size, world_size)
     loader = InfiniteDataLoader(dataset, batch_size=batch_size, num_workers=nw, sampler=sampler, pin_memory=True,
                                 collate_fn=MixedDataset.collate_fn4 if quad else MixedDataset.collate_fn)
     return loader, dataset
