@@ -851,27 +851,31 @@ software, so both sides compute the same thing.
 
 **Usage.**
 
-1. Export the sensor's training profile from the annotation software (`profile_for_training`, format
-   `sensor_aug/1`). It is one JSON per sensor and modality.
-2. Calibrate the sources once per profile. This reads the training selection's tiles (the windows training reads,
+1. Export the sensor's training profile from the annotation software ("Download for training", format
+   `sensor_aug/2`). It is one JSON per sensor and modality, and carries the sensor's own noise correction through its
+   JPEG (`noise_gain`). Profiles downloaded before format 2 have none: a warning says so at start-up, and 1 (or a
+   format-1 calibration's value) is used.
+2. Calibrate the sources once. Calibrations do not depend on the sensor: one folder serves every profile. This reads the training selection's tiles (the windows training reads,
    already clipped to `valid_region`). It is exhaustive by default, uses one process per core, and is resumable
    (finished datasets are skipped):
 
    ```shell
-   python tools/calibrate_curated.py --data data/mixed/curated_pretrain.yaml --profile profiles/camA.rgb.json \
-       --out calib/camA            # writes calib/camA/<dataset>.<modality>.json (plain sources: <source>.json)
+   python tools/calibrate_curated.py --data data/mixed/curated_pretrain.yaml \
+       --out calib                 # writes calib/<dataset>.<modality>.json (plain sources: <source>.json)
    python tools/calibrate_curated.py ... --dry-run     # what would be calibrated, and how many frames
    ```
 
    Sources calibrated: those with `sensor_profile`, else the curated sources, else every source but the target
    (`--source a b` to choose). `--n 2000` samples 2000 frames per dataset instead of reading all of them. Time: about 0.7 s per
-   1024 x 768 frame per core (6 scales), plus a few seconds per dataset for the noise loop through JPEG.
-   Calibrations depend on the profile (noise gain, tone fit), so use one `--out` folder per profile.
+   1024 x 768 frame per core (6 scales). `--profile` is optional and only notes the datasets already stored
+   below that sensor's JPEG quality (their JPEG step is skipped). Calibrations made before format 2
+   (`sensor_aug_source/1`) still work but lack the tone statistics: re-run with `--overwrite` only for the tone
+   step.
 3. Set the keys on the sources it should change. Never set them on the sensor's own data:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `sensor_profile` | off | profile JSON path, or a list `[{profile: a.json, weight: 2, source_params: calib/a}, ...]` (one profile drawn per sample, by weight). Per source only: never on the sensor's own data. The profile's `modality` must match a curated source's |
+| `sensor_profile` | off | profile JSON path, or a list `[{profile: a.json, weight: 2}, {profile: b.json, weight: 1}]`: one sensor drawn per sample (all its mosaic cells), with probability weight / sum of weights. Adding a sensor is one more entry. Per source only: never on the sensor's own data. A profile whose `modality` differs from a curated source's is refused at start-up |
 | `profile_source_params` | required | folder of calibrations: curated sources look up `<dataset>.<modality>.json`, plain sources `<source name>.json` (or name the file itself). Datasets without a file get no profile; their names are logged once at start-up |
 | `profile_prob` | 0.8 | chance a training sample gets the profile (the rest stay as they are) |
 | `profile_steps` | `[blur, noise, jpeg]` | any of `blur`, `noise`, `jpeg`, `tone` (lightness histogram and colour cast matched to the sensor), `stripes` (fixed-pattern row / column noise). Vignetting is never applied |
@@ -881,7 +885,7 @@ software, so both sides compute the same thing.
 level.
 
 ```yaml
-profile_source_params: calib/camA      # top-level default for the sources below
+profile_source_params: calib          # top-level default for the sources below
 train_sources:
   - name: camA                         # the sensor itself: no profile
     path: /data/camA/images/train
@@ -917,7 +921,8 @@ train_sources:
 
 **Implementation.**
 - `utils/sensor_aug.py` is vendored unchanged from the annotation software (`apply`, `calibrate`, the estimators).
-  Update it by copying the new version over; its file formats are versioned (`sensor_aug/1`, `sensor_aug_source/1`).
+  Update it by copying the new version over; its file formats are versioned (profiles `sensor_aug/2`, calibrations `sensor_aug_source/2`; format 1 of both still
+  reads).
 - `utils/sensor_profile.py`:
   - `parse_sensor` validates the keys at start-up: files, modality, steps, jitter, and refuses a profile without
     calibrations.

@@ -291,8 +291,13 @@ def test_calibrate_tool_writes_and_resumes(sources, curated, tmp_path, capsys, p
     main(['--data', str(y), '--out', str(out), '--workers', '1'])
     text = capsys.readouterr().out
     res = json.loads((out / 'dsA.rgb.json').read_text())
-    assert res['format'] == 'sensor_aug_source/1' and res['n'] == res['of'] > 0 and res['scales'][3] == 1.0
-    assert res['source']['modality'] == 'rgb' and res['profile'] == 'stub' and res['noise_gain'] is not None
+    assert res['format'] == 'sensor_aug_source/2' and res['n'] == res['of'] > 0 and res['scales'][3] == 1.0
+    assert res['source']['modality'] == 'rgb' and 'noise_gain' not in res  # sensor-independent: any profile works
+    assert len(res['tone_stats']['hist_L']) == 256
+    img = (np.random.default_rng(0).random((64, 64, 3)) * 255).astype(np.uint8)  # the tone step works from the stats
+    toned = sensor_aug.apply(img, dict(PROFILE, noise_gain=[1.0] * 12), {0: res}, 1.0, np.random.default_rng(0),
+                             steps=('blur', 'noise', 'tone', 'jpeg'))
+    assert toned.shape == img.shape
     assert 'dsB.rgb.json: NOT calibrated' in text  # 3 tiles: too few frames
     main(['--data', str(y), '--out', str(out), '--workers', '1'])
     assert 'dsA.rgb.json: exists, skipped' in capsys.readouterr().out

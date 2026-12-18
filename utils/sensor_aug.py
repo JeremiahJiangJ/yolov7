@@ -12,8 +12,10 @@ Agreed with the training side:
   stored below the drawn quality (re-encoding them would change nothing but cost).
 - Mosaic tiles from different datasets: ``region_mask`` gives each pixel its source id; padding gets nothing.
 
-Formats: a training profile (``profile_for_training`` in the software, "format": "sensor_aug/1") and a source params
-file per (dataset, modality) from ``calibrate`` ("format": "sensor_aug_source/1"). CLI: ``python sensor_aug.py
+Formats: a training profile (``profile_for_training`` in the software, "format": "sensor_aug/2", with the sensor's own
+noise correction) and a sensor-independent source params file per (dataset, modality) from ``calibrate`` ("format":
+"sensor_aug_source/2"): fit each dataset once, then use any sensor's profile with it (SENSOR-INDEPENDENT FITS CHANGE;
+format 1 files, with a noise gain and tone fit for one sensor, still work). CLI: ``python sensor_aug.py
 calibrate --items items.json --profile A.json --out ds.rgb.json`` and ``python sensor_aug.py apply ...`` (tests).
 Revert: delete this file, the imports in sensor_profile.py and the /sensors/{name}/training-profile route.
 """
@@ -243,8 +245,8 @@ def _degrade(img: np.ndarray, profile: dict, params: dict, s: float, rng: np.ran
         by = math.sqrt(max(0.0, ty * ty - src_sy * src_sy)) * jb
         if bx > 0.05 or by > 0.05:
             x = cv2.GaussianBlur(x, (0, 0), sigmaX=max(bx, 0.01), sigmaY=max(by, 0.01))
-    if "tone" in steps and params.get("tone"):
-        t = params["tone"]
+    t = (tone_fit(params["tone_stats"], profile) if params.get("tone_stats") else params.get("tone")) if "tone" in steps else None
+    if t:
         lab = cv2.cvtColor(x, cv2.COLOR_BGR2LAB).astype(np.float32)
         lab[..., 0] = np.array(t["lut_L"], np.float32)[lab[..., 0].astype(np.uint8)]
         lab[..., 1] = (lab[..., 1] - 128) * t["sat_gain"] + 128 + t["da"]
@@ -258,7 +260,9 @@ def _degrade(img: np.ndarray, profile: dict, params: dict, s: float, rng: np.ran
             if np.isnan(target).all():
                 target = np.zeros(len(MID))
             target = np.where(np.isnan(target), np.nanmedian(target), target)
-            gain = np.array(params.get("noise_gain") or [1.0] * len(MID), float)
+            # SENSOR-INDEPENDENT FITS CHANGE: the noise correction belongs to the sensor (its JPEG and noise texture), so
+            # it comes with the profile; a source file's own (format 1, fitted for one sensor) only when the profile has none
+            gain = np.array(profile.get("noise_gain") or params.get("noise_gain") or [1.0] * len(MID), float)
             add = np.maximum(0.0, target - src_nv) * gain * float(rng.uniform(*jitter))
             if add.max() > 0:
                 lum = cv2.cvtColor(x, cv2.COLOR_BGR2GRAY).astype(np.float32)
@@ -362,20 +366,73 @@ def _rescale(img: np.ndarray, s: float, rng: np.random.Generator) -> np.ndarray:
                           borderMode=cv2.BORDER_REFLECT)
 
 
-def _fit_tone(frames: list[np.ndarray], profile: dict) -> dict | None:
-    """The source's lightness histogram matched to the sensor's (cdf_L), and its colour cast / saturation shifted to
-    the sensor's: one fit per dataset, applied only with the "tone" step."""
+def tone_stats(frame: np.ndarray) -> dict:
+    """A frame's tone statistics (sensor-independent): lightness histogram and colour sums in Lab (every 7th pixel)."""
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB).reshape(-1, 3)[::7].astype(np.float32)
+    return {"hist_L": np.bincount(lab[:, 0].astype(np.uint8), minlength=256).astype(np.int64).tolist(),
+            "sum_a": float((lab[:, 1] - 128).sum()), "sum_b": float((lab[:, 2] - 128).sum()),
+            "sum_sat": float(np.hypot(lab[:, 1] - 128, lab[:, 2] - 128).sum()), "n": int(len(lab))}
+
+
+def tone_fit(stats: dict, profile: dict) -> dict | None:
+    """The dataset's lightness histogram matched to the sensor's (cdf_L), and its colour cast / saturation shifted to
+    the sensor's. Cheap: computed from the dataset's statistics and the profile when training starts (or per call)."""
     t = profile.get("tone") or {}
-    if not t.get("cdf_L") or not frames:
+    if not t.get("cdf_L") or not stats or not stats.get("n"):
         return None
-    lab = np.concatenate([cv2.cvtColor(a, cv2.COLOR_BGR2LAB).reshape(-1, 3)[::7] for a in frames]).astype(np.float32)
-    hl = np.bincount(lab[:, 0].astype(np.uint8), minlength=256).astype(np.float64)
-    lut = np.clip(np.interp(np.cumsum(hl) / hl.sum(), np.array(t["cdf_L"]), np.arange(256)), 0, 255)
-    sat = float(np.mean(np.hypot(lab[:, 1] - 128, lab[:, 2] - 128))) + 1e-3
+    hl = np.array(stats["hist_L"], np.float64)
+    # each lightness value at the middle of its share of the histogram (not its top): a value holding much of the
+    # image (a flat field) then lands where it belongs instead of at the bright end of its range
+    mid = (np.cumsum(hl) - hl / 2) / max(hl.sum(), 1.0)
+    lut = np.clip(np.interp(mid, np.array(t["cdf_L"]), np.arange(256)), 0, 255)
+    n = float(stats["n"])
+    sat = stats["sum_sat"] / n + 1e-3
     gain = float(np.clip((t.get("saturation") or sat) / sat, 0.3, 3.0))
-    da = float((t.get("cast_a") or 0.0) - (lab[:, 1].mean() - 128) * gain)
-    db = float((t.get("cast_b") or 0.0) - (lab[:, 2].mean() - 128) * gain)
+    da = float((t.get("cast_a") or 0.0) - stats["sum_a"] / n * gain)
+    db = float((t.get("cast_b") or 0.0) - stats["sum_b"] / n * gain)
     return {"lut_L": [round(float(v), 2) for v in lut], "sat_gain": gain, "da": da, "db": db}
+
+
+def _reference_frames(seed: int = 0, n: int = 6, size: int = 384) -> list[np.ndarray]:
+    """Clean synthetic frames for the noise correction: flat areas at every brightness, smooth ramps and edges."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for k in range(n):
+        img = np.zeros((size, size, 3), np.float32)
+        ramp = np.tile(np.linspace(0, 255, size, dtype=np.float32), (size, 1))
+        img[:] = (ramp if k % 2 == 0 else ramp.T)[..., None]
+        for _ in range(10):   # flat patches at random brightness and colour
+            x, y = (int(v) for v in rng.integers(0, size - 80, 2))
+            img[y:y + int(rng.integers(40, 80)), x:x + int(rng.integers(40, 80))] = rng.integers(10, 245, 3)
+        out.append(np.clip(cv2.GaussianBlur(img, (0, 0), 1.0) + 0.5, 0, 255).astype(np.uint8))
+    return out
+
+
+def noise_gain_for_profile(profile: dict, seed: int = 0) -> list[float] | None:
+    """SENSOR-INDEPENDENT FITS CHANGE: per brightness level, the factor that makes noise added at this sensor's
+    level, then this sensor's JPEG (median quality), measure like the sensor: JPEG removes much of fine noise, more
+    the lower the quality and the finer the grain. A property of the sensor (its noise, texture and JPEG), so it is
+    stored in its training profile and works with any dataset's fit. Up to five damped rounds on clean reference
+    frames."""
+    if not profile.get("noise_var"):
+        return None
+    target = np.array([v if v is not None else np.nan for v in profile["noise_var"]], float)
+    d = (profile.get("jpeg") or {}).get("deciles")
+    q = int(round(d[len(d) // 2])) if d else None
+    frames = _reference_frames(seed)
+    clean = {"scales": [1.0], "sigma_x": [0.0], "sigma_y": [0.0], "noise_var": [[0.0] * len(MID)]}
+    gain = np.ones(len(MID))
+    rng = np.random.default_rng(seed)
+    prof = dict(profile)
+    for _ in range(5):   # JPEG's effect on fine noise is strongly non-linear (small values quantized away)
+        prof["noise_gain"] = gain.tolist()
+        outs = [_degrade(a, prof, clean, 1.0, rng, ("noise",), (1.0, 1.0)) for a in frames]
+        if q is not None:
+            outs = [jpeg(o, q) for o in outs]
+        got = np.array([v if v is not None else np.nan for v in noise_single(outs)], float)
+        ratio = np.where(np.isnan(got) | np.isnan(target) | (got <= 1e-3), 1.0, target / np.maximum(got, 1e-3))
+        gain = np.clip(gain * np.clip(ratio, 0.25, 6.0) ** 0.85, 0.05, 50.0)
+    return [round(float(g), 4) for g in gain]
 
 
 EDGE_BINS = np.arange(0, 14.01, 0.25)   # edge widths come on this 0.25 px grid (edge_samples): exact histograms
@@ -393,7 +450,8 @@ def _measure_item(args) -> dict | None:
     path = item[0] if isinstance(item, (list, tuple)) else item
     with open(str(path), "rb") as f:
         q, sm = _dqt_quality(f.read(1 << 20))
-    out = {"size": [int(img.shape[1]), int(img.shape[0])], "q": q, "samp": sm, "hx": [], "hy": [], "nv": []}
+    out = {"size": [int(img.shape[1]), int(img.shape[0])], "q": q, "samp": sm, "hx": [], "hy": [], "nv": [],
+           "tone": tone_stats(img)}
     for s in scales:
         sc = _rescale(img, s, rng)
         smp = edge_samples([sc])
@@ -420,9 +478,9 @@ def _hist_pct(h: np.ndarray, p: float, min_n: int = 10) -> float | None:
 
 def calibrate(items: list, profile: dict | None = None, n: int | None = None, seed: int = 0, scales=SCALES,
               workers: int = 1, progress=lambda p, m: None) -> dict:
-    """The source params of one curated dataset (one modality): its own blur and noise after the pipeline's rescale
-    at each s, its files' JPEG quality, and (with a profile) the noise gain closing the loop through JPEG and the
-    tone fit. ``items``: (path, window or None, valid region or None), the training frames of that dataset; ``n`` of
+    """The source params of one curated dataset (one modality), sensor-independent: its own blur and noise after the
+    pipeline's rescale at each s, its files' JPEG quality, and its tone statistics. Any sensor's profile works with
+    the result (the noise correction and tone match come from the profile). ``items``: (path, window or None, valid region or None), the training frames of that dataset; ``n`` of
     them are read (None or 0: all of them, exhaustive). Streams frame by frame (memory stays small at any n) and
     spreads the work over ``workers`` processes."""
     rng = np.random.default_rng(seed)
@@ -432,6 +490,7 @@ def calibrate(items: list, profile: dict | None = None, n: int | None = None, se
     hy = np.zeros_like(hx)
     nv: list[list[list[float]]] = [[[] for _ in MID] for _ in scales]
     qs, samp, sizes, e1, n1, got = [], {}, {}, [], [], 0
+    ts = {"hist_L": np.zeros(256, np.int64), "sum_a": 0.0, "sum_b": 0.0, "sum_sat": 0.0, "n": 0}
     if workers and workers > 1:
         import multiprocessing as mp
         pool = mp.get_context("spawn").Pool(workers)
@@ -453,6 +512,9 @@ def calibrate(items: list, profile: dict | None = None, n: int | None = None, se
                         nv[si][lv].append(v)
             if r["q"] is not None:
                 qs.append(r["q"])
+            ts["hist_L"] += np.array(r["tone"]["hist_L"], np.int64)
+            for key in ("sum_a", "sum_b", "sum_sat", "n"):
+                ts[key] += r["tone"][key]
             samp[r["samp"] or "none"] = samp.get(r["samp"] or "none", 0) + 1
             sz = tuple(r["size"])
             sizes[sz] = sizes.get(sz, 0) + 1
@@ -484,45 +546,24 @@ def calibrate(items: list, profile: dict | None = None, n: int | None = None, se
         warnings.append("sharpness varies more than 2x across its images: several cameras?")
     if spread["noise_mid_p10_p90"] and spread["noise_mid_p10_p90"][1] > 4 * max(spread["noise_mid_p10_p90"][0], 1e-3):
         warnings.append("noise varies more than 4x across its images: several cameras?")
-    out = {"format": "sensor_aug_source/1", "version": VERSION, "opencv": cv2.__version__, "n": got,
+    out = {"format": "sensor_aug_source/2", "version": VERSION, "opencv": cv2.__version__, "n": got,
            "of": len(items), "scales": list(scales), "sigma_x": sx, "sigma_y": sy, "noise_var": noise,
            "jpeg_q": ({"n": len(qs), "p10": float(np.percentile(qs, 10)), "median": float(np.median(qs)),
                        "p90": float(np.percentile(qs, 90))} if qs else None),
            "jpeg_share": len(qs) / got, "chroma": max(samp, key=samp.get) if samp else None,
            "sizes": [[int(w), int(h), c] for (w, h), c in sorted(sizes.items(), key=lambda kv: -kv[1])[:4]],
-           "spread": spread, "warnings": warnings, "noise_gain": None, "tone": None,
-           "profile": (profile or {}).get("sensor")}
-    if profile:
-        # the noise loop through JPEG and the tone fit: on a fixed subset (24 frames), read again
-        progress(0.9, "closing the noise loop through JPEG")
-        sub = [f for f in (_read(items[int(i)]) for i in order[np.linspace(0, len(order) - 1, min(24, len(order))).astype(int)]) if f is not None]
-        out["noise_gain"] = _noise_gain(sub, profile, out, np.random.default_rng(seed))
-        out["tone"] = _fit_tone(sub, profile)
+           "spread": spread, "warnings": warnings,
+           # SENSOR-INDEPENDENT FITS CHANGE: the dataset's tone statistics (the match to a sensor is made from them and
+           # its profile); no noise correction or tone fit for one sensor here any more: any profile works with this file
+           "tone_stats": {"hist_L": ts["hist_L"].tolist(), "sum_a": ts["sum_a"], "sum_b": ts["sum_b"],
+                          "sum_sat": ts["sum_sat"], "n": ts["n"]}}
+    if profile:   # only for the report: a dataset stored below this sensor's JPEG quality
         q = draw_quality(profile, np.random.default_rng(seed))
         if out["jpeg_q"] and q is not None and out["jpeg_q"]["median"] < q:
             out["warnings"].append(f"stored at JPEG quality {out['jpeg_q']['median']:.0f}, below the sensor's: "
                                    "the JPEG step is skipped for it; only blur and noise are added")
     progress(1.0, "done")
     return out
-
-
-def _noise_gain(frames: list[np.ndarray], profile: dict, params: dict, rng: np.random.Generator) -> list[float]:
-    """Per level, the factor that makes added noise + the sensor's JPEG measure like the sensor (JPEG smooths some
-    of it away): up to five damped rounds at s = 1, the sensor's median quality."""
-    target = np.array([v if v is not None else np.nan for v in profile["noise_var"]], float)
-    d = (profile.get("jpeg") or {}).get("deciles")
-    q = int(round(d[len(d) // 2])) if d else None
-    gain = np.ones(len(MID))
-    p = dict(params)
-    for _ in range(5):   # JPEG's effect on fine noise is strongly non-linear (small values quantized away)
-        p["noise_gain"] = gain.tolist()
-        outs = [_degrade(a, profile, p, 1.0, rng, ("noise",), (1.0, 1.0)) for a in frames]
-        if q is not None:
-            outs = [jpeg(o, q) for o in outs]
-        got = np.array([v if v is not None else np.nan for v in noise_single(outs)], float)
-        ratio = np.where(np.isnan(got) | np.isnan(target) | (got <= 1e-3), 1.0, target / np.maximum(got, 1e-3))
-        gain = np.clip(gain * np.clip(ratio, 0.25, 6.0) ** 0.85, 0.05, 50.0)
-    return [round(float(g), 4) for g in gain]
 
 
 # ------------------------------------------------------------------ command line
@@ -532,7 +573,7 @@ def _main(argv=None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("calibrate", help="source params of one dataset (one modality)")
     c.add_argument("--items", required=True, help="JSON list of [path, window|null, valid_region|null] (or paths)")
-    c.add_argument("--profile", help="the sensor's training profile JSON (adds the noise gain and tone fit)")
+    c.add_argument("--profile", help="optional: a sensor's training profile, only to report datasets stored below its JPEG quality")
     c.add_argument("--n", type=int, default=0, help="frames read; 0 = all of them (exhaustive, the default)")
     c.add_argument("--workers", type=int, default=1, help="processes (exhaustive fitting: one per CPU core)")
     c.add_argument("--seed", type=int, default=0)
