@@ -1,7 +1,7 @@
 # Sensor-profile augmentation (utils/sensor_profile.py, utils/sensor_aug.py vendored from the annotation software):
 # config validation, the region mask through mosaic / crop / letterbox / random_perspective, padding untouched,
 # training only, seeded determinism, missing calibrations, tools/calibrate_curated.py, and a fixed-image consistency
-# case shared with the annotation software (same definition there; exact hash only with the same OpenCV / NumPy).
+# case shared with the annotation software (same definition there; exact hash only with the same OpenCV).
 
 import copy
 import hashlib
@@ -32,10 +32,11 @@ GOLDEN_PARAMS = {
         "sigma_y": [1.5, 1.2, 1.0], "noise_var": [[4.0] * 12, [3.0] * 12, [2.0] * 12], "jpeg_q": {"median": 75.0},
         "noise_gain": [1.2] * 12}}
 GOLDEN_S, GOLDEN_SEED = 1.25, 2026
-# recorded with OpenCV 5.1.0, NumPy below; elsewhere the statistics must agree within tolerance
-GOLDEN = {"opencv": "5.1.0", "numpy": "2.5.3",
-          "sha256": "4a50159d032615e40b4cad8e702a45ceb30c646a325ee0ee93716a97ca732bf6",
-          "mean": 128.9013, "mad": 2.2814}
+# recorded with OpenCV 5.1.0 (the annotation software reproduces it with NumPy 2.2.6 and 2.5.3); with another OpenCV
+# the statistics must agree within tolerance
+GOLDEN = {"opencv": "5.1.0",
+          "sha256": "a266b14eea23384d13abc58d266b495d5ac8e4e15175b54737753b7d6c88bd93",
+          "mean": 128.9221, "mad": 2.2129}
 
 
 def golden_image():
@@ -68,7 +69,7 @@ def test_golden_fixed_image():
     assert np.array_equal(out[:, 192:], img[:, 192:])  # padding untouched
     mad = float(np.abs(out.astype(int) - img).mean())
     stats = {"sha256": hashlib.sha256(out.tobytes()).hexdigest(), "mean": float(out.mean()), "mad": mad}
-    if cv2.__version__ == GOLDEN["opencv"] and np.__version__ == GOLDEN["numpy"]:
+    if cv2.__version__ == GOLDEN["opencv"]:
         assert stats["sha256"] == GOLDEN["sha256"], stats
     assert abs(stats["mean"] - GOLDEN["mean"]) < 0.5, stats
     assert abs(stats["mad"] - GOLDEN["mad"]) < 0.5, stats

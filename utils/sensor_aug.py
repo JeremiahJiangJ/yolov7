@@ -297,6 +297,12 @@ def apply(img: np.ndarray, profile: dict, source_params_by_id: dict, s: float, r
         own = [params]
     else:
         own = []
+        # REGION CROP FIX: each source is degraded only inside its bounding box plus a margin that covers the widest
+        # blur it can get (was: the whole image once per source, 2.5-3x slower with several sources in a mosaic).
+        # Blur, tone and noise are local, so the pixels inside the region are the same but for the random draws.
+        tx, ty = _sensor_sigma(profile)
+        pad = int(math.ceil(3 * max(tx, ty) * max(jitter))) + 1
+        h, w = region_mask.shape[:2]
         for i in sorted(int(v) for v in np.unique(region_mask)):
             if i == pad_id:
                 continue
@@ -304,7 +310,12 @@ def apply(img: np.ndarray, profile: dict, source_params_by_id: dict, s: float, r
             if params is None:
                 continue
             m = region_mask == i
-            out[m] = _degrade(img, profile, params, s, rng, steps, jitter)[m]
+            ys, xs = np.nonzero(np.any(m, axis=1))[0], np.nonzero(np.any(m, axis=0))[0]
+            y0, y1 = max(0, int(ys[0]) - pad), min(h, int(ys[-1]) + 1 + pad)
+            x0, x1 = max(0, int(xs[0]) - pad), min(w, int(xs[-1]) + 1 + pad)
+            part = _degrade(img[y0:y1, x0:x1], profile, params, s, rng, steps, jitter)
+            mm = m[y0:y1, x0:x1]
+            out[y0:y1, x0:x1][mm] = part[mm]
             own.append(params)
     if "jpeg" in steps and own:
         q = draw_quality(profile, rng)
@@ -324,7 +335,10 @@ def _read(item) -> np.ndarray | None:
     """An item: (path, tile window (x0, y0, x1, y1) or None, valid region or None) -> the training frame (BGR)."""
     path, win, valid = (list(item) + [None, None])[:3]
     data = np.fromfile(str(path), np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)   # JPEG, MPO (first picture), PNG, TIFF
+    # EXIF FIX: orientation ignored, as the training reader does (PIL, no EXIF rotation): otherwise a rotated JPEG's
+    # tile window lands on other pixels and sigma x / y swap. 16-bit images are shifted to 8 bits by OpenCV, where the
+    # training reader stretches them by percentiles: an approximation for those (rare) images.
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)   # JPEG, MPO (first picture), PNG, TIFF
     if img is None:
         return None
     if win:

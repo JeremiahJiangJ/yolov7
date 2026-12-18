@@ -909,9 +909,10 @@ train_sources:
   land on.
 - `jpeg_prob` and `sensor_profile` on the same source are refused, because both compress. Validation and test data
   are never changed.
-- Cost: one blur, noise and JPEG pass per dataset present in the sample, on the whole image. That is about 25 ms per
-  dataset at 640 x 640 and about 90 ms at 1280 x 1280, per CPU core. A curated mosaic with tiles from 4 datasets
-  costs about 4x that. Watch GPU utilisation, and lower `profile_prob` or add workers if the loader falls behind.
+- Cost: each dataset in the sample is degraded only inside its own cells (plus a blur margin), so the cost hardly
+  depends on how many datasets a mosaic holds. It is about 40 ms per sample at 640 x 640 and about 150 ms at
+  1280 x 1280, per CPU core. Watch GPU utilisation, and lower `profile_prob` or add workers if the loader falls
+  behind.
 - Check the result with `tools/inspect_sample.py` (it builds samples with the profile) next to real sensor frames.
 
 **Implementation.**
@@ -1045,8 +1046,9 @@ GPUs were not available):
 - Repeat-factor sampling is only available through a multi-source data yaml (a single source works).
 - Sensor-profile augmentation: tested on synthetic frames and stub profiles, not yet on a real profile or the real
   curated data; check `tools/inspect_sample.py` samples against real sensor frames before a long run. Calibration
-  reads files with OpenCV (`cv2.imdecode`), training with PIL (`utils/curated.py: read_window`): for JPEGs with an
-  EXIF rotation and for 16-bit files the two can differ, so those datasets' calibrations are approximate.
+  reads files with OpenCV (EXIF rotation ignored, as training's PIL reader does), training with PIL: 16-bit files are
+  shifted to 8 bits by OpenCV but percentile-stretched by `utils/curated.py: read_window`, so calibrations of 16-bit
+  datasets are approximate.
 - Curated sources: tested on a synthetic `curated_dataset/` built to the curation repo's schema, not on the real one
   (check the logged selection sizes against the repo's report first). Samples with ignore regions are skipped, not
   masked. `variant:` uses a copy of the repo's variant list: set `curation_repo:` if the repo's list changed.
