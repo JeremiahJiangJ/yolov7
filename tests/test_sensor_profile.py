@@ -75,6 +75,38 @@ def test_golden_fixed_image():
     assert abs(stats["mad"] - GOLDEN["mad"]) < 0.5, stats
 
 
+def golden_v3():
+    """Format-3 shared case (same definition as _golden_v3 in the annotation software): detail curves, the sensor
+    sigma 1.0 softer than the source at every scale."""
+    k = sensor_aug._K - float(np.mean(sensor_aug._K[sensor_aug.DETAIL_F <= sensor_aug.DETAIL_LOW]))
+    sens = [round(float(-6 * f), 4) for f in sensor_aug.DETAIL_F]
+    srcd = [round(float(v + 1.0 * kk), 4) for v, kk in zip(sens, k)]
+    prof = {"format": "sensor_aug/3", "sensor": "golden3", "modality": "rgb", "edge_width_x": 3.0, "edge_width_y": 2.5,
+            "detail": sens, "noise_var": [1.0] * 12, "noise_spectrum": None, "noise_chroma": 0.0, "noise_gain": [2.0] * 12,
+            "jpeg": {"deciles": [85] * 9}}
+    par = {"format": "sensor_aug_source/3", "version": 2, "scales": [0.5, 1.0, 1.6], "sigma_x": [0.5, 0.6, 0.8],
+           "sigma_y": [0.5, 0.6, 0.8], "noise_var": [[3.0] * 12, [0.3] * 12, [0.2] * 12], "detail": [srcd, srcd, None],
+           "jpeg_q": {"median": 95.0}}
+    return prof, par
+
+
+GOLDEN_V3 = {"opencv": "5.1.0", "sha256": "a97b6e9a6de98842e5acbb6583d0c393e53e642844336225a1b0b7f786a699a8",
+             "mean": 128.8853, "mad": 2.6045}
+
+
+def test_golden_fixed_image_v3():
+    prof, par = golden_v3()
+    bp = sensor_aug.blur_plan(prof, par, 1.0)
+    assert abs(bp['detail'] - 1.0) < 1e-3 and bp['x'] > bp['y']  # the detail curve's amount, the edges' x / y split
+    img = golden_image()
+    out = sensor_aug.apply(img, prof, {0: par}, 0.8, np.random.default_rng(2026))
+    stats = {"sha256": hashlib.sha256(out.tobytes()).hexdigest(), "mean": float(out.mean()),
+             "mad": float(np.abs(out.astype(int) - img).mean())}
+    if cv2.__version__ == GOLDEN_V3["opencv"]:
+        assert stats["sha256"] == GOLDEN_V3["sha256"], stats
+    assert abs(stats["mean"] - GOLDEN_V3["mean"]) < 0.5 and abs(stats["mad"] - GOLDEN_V3["mad"]) < 0.5, stats
+
+
 # ------------------------------------------------------------------ stub profile / calibrations
 PROFILE = {"format": "sensor_aug/1", "sensor": "stub", "modality": "rgb", "edge_width": 3.0,
            "noise_var": [16.0] * 12, "jpeg": {"deciles": [80, 85, 90, 95]}}
@@ -272,6 +304,16 @@ def test_curated_per_dataset_calibration(curated, hyp, profile_files, caplog):
     with caplog.at_level(logging.INFO):
         parse_sensor({**s, 'sensor_profile': big}, 'open', modality='rgb').bind(['dsA'])
     assert 'up to noise sigma' in caplog.text and 'a large correction' in caplog.text
+    # stale calibrations (an older sensor_aug) and profiles without a detail curve: warned once at start-up
+    assert 'older sensor_aug' in caplog.text and 'no detail curve in the profile' in caplog.text
+    prof3, par3 = golden_v3()
+    (calib / 'dsA.rgb.json').write_text(json.dumps(dict(par3, version=sensor_aug.VERSION)))
+    p3 = tmp_path_factory_profile(calib.parent, dict(prof3, edge_width_x=6.0, edge_width_y=6.0))
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        parse_sensor({**s, 'sensor_profile': p3}, 'open', modality='rgb').bind(['dsA'])
+    assert 'older sensor_aug' not in caplog.text and 'no detail curve' not in caplog.text
+    assert 'differ beyond what scene content explains for 1 dataset(s)' in caplog.text  # edges 2.3 vs detail 1.0
 
 
 def test_mixed_loader_end_to_end(sources, curated, hyp, profile_files):
@@ -308,7 +350,7 @@ def test_calibrate_tool_writes_and_resumes(sources, curated, tmp_path, capsys, p
     main(['--data', str(y), '--out', str(out), '--workers', '1'])
     text = capsys.readouterr().out
     res = json.loads((out / 'dsA.rgb.json').read_text())
-    assert res['format'] == 'sensor_aug_source/2' and res['n'] == res['of'] > 0 and res['scales'][3] == 1.0
+    assert res['format'] == 'sensor_aug_source/3' and res['n'] == res['of'] > 0 and res['scales'][3] == 1.0
     assert res['source']['modality'] == 'rgb' and 'noise_gain' not in res  # sensor-independent: any profile works
     assert len(res['tone_stats']['hist_L']) == 256
     img = (np.random.default_rng(0).random((64, 64, 3)) * 255).astype(np.uint8)  # the tone step works from the stats

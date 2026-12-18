@@ -843,18 +843,21 @@ across x and y, noise per brightness level (with its texture and colour speckle)
 optional tone and stripes. This augmentation puts that look on the training samples of the sources you choose.
 
 It adds **only what the source lacks**. For each source dataset (and modality), a calibration file records the
-dataset's own blur and noise after the training pipeline's rescale by s. The augmentation then adds
-sqrt(sensor² − source(s)²) blur per axis and (sensor − source(s)) noise variance, both times a random factor in
-`profile_jitter`. Last comes one JPEG pass at a quality drawn from the sensor's deciles, skipped when every dataset in
+dataset's own blur, fine-detail level and noise after the training pipeline's rescale by s. The augmentation then adds
+the Gaussian blur that brings the source's detail curve (contrast-normalised power at fine frequencies) down to the
+sensor's, split over x / y like their edge widths, and (sensor − source(s)) noise variance, both times a random factor
+in `profile_jitter`. The sensor's noise is its frame-pair curve (two consecutive frames, aligned, the stillest pairs).
+Last comes one JPEG pass at a quality drawn from the sensor's deciles, skipped when every dataset in
 the sample is already stored below that quality. `utils/sensor_aug.py` is vendored unchanged from the annotation
 software, so both sides compute the same thing.
 
 **Usage.**
 
 1. Export the sensor's training profile from the annotation software ("Download for training", format
-   `sensor_aug/2`). It is one JSON per sensor and modality, and carries the sensor's own noise correction through its
-   JPEG (`noise_gain`). Profiles downloaded before format 2 have none: a warning says so at start-up, and 1 (or a
-   format-1 calibration's value) is used.
+   `sensor_aug/3`). It is one JSON per sensor and modality, and carries the sensor's detail curve and its own noise
+   correction through its codec (`noise_gain`). Older profiles still load: without a detail curve (format 2) the blur
+   comes from edge widths only, which under-blurs by about 20%; without `noise_gain` (format 1) the added noise comes
+   out too weak. Both are warned at start-up: download the profile again.
 2. Calibrate the sources once. Calibrations do not depend on the sensor: one folder serves every profile. This reads the training selection's tiles (the windows training reads,
    already clipped to `valid_region`). It is exhaustive by default, uses one process per core, and is resumable
    (finished datasets are skipped):
@@ -866,11 +869,12 @@ software, so both sides compute the same thing.
    ```
 
    Sources calibrated: those with `sensor_profile`, else the curated sources, else every source but the target
-   (`--source a b` to choose). `--n 2000` samples 2000 frames per dataset instead of reading all of them. Time: about 0.7 s per
+   (`--source a b` to choose). `--n 2000` samples 2000 frames per dataset instead of reading all of them. Time: about 0.5 s per
    1024 x 768 frame per core (6 scales). `--profile` is optional and only notes the datasets already stored
-   below that sensor's JPEG quality (their JPEG step is skipped). Calibrations made before format 2
-   (`sensor_aug_source/1`) still work but lack the tone statistics: re-run with `--overwrite` only for the tone
-   step.
+   below that sensor's JPEG quality (their JPEG step is skipped). Calibrations made by an older `sensor_aug`
+   (format `sensor_aug_source/1` or `/2`, or `version` below the vendored one) still load, but measure the source the
+   old way. A warning names their folders at start-up: recalibrate into a new `--out` folder (or with
+   `--overwrite`; without it, existing files are skipped).
 3. Set the keys on the sources it should change. Never set them on the sensor's own data:
 
 | Key | Default | Meaning |
@@ -921,8 +925,15 @@ train_sources:
 
 **Implementation.**
 - `utils/sensor_aug.py` is vendored unchanged from the annotation software (`apply`, `calibrate`, the estimators).
-  Update it by copying the new version over; its file formats are versioned (profiles `sensor_aug/2`, calibrations `sensor_aug_source/2`; format 1 of both still
-  reads).
+  Update it by copying the new version over; its file formats are versioned (profiles `sensor_aug/3`, calibrations
+  `sensor_aug_source/3` with a `version`; older formats still read, with the start-up warnings above).
+- Checked on real footage (tests/test_sensor_real_frames.py; frames of a CC BY 3.0 drone video as the sensor, the
+  same frames downscaled x3 as the source) and in a known-answer test on CODrone frames (a known blur + JPEG as the
+  sensor, other frames as the source). At strong blur (σ 1.2) the added blur came within 0.03–0.08 of the true value
+  at every scale; the previous edge-width method was about 0.25 short. At weak blur (σ 0.6) it
+  under-blurs at upscales (s ≥ 1.25) by up to about 0.2.
+- At start-up, datasets where the detail curve and the edge widths disagree beyond what scene content explains are
+  logged (the detail curve is used).
 - `utils/sensor_profile.py`:
   - `parse_sensor` validates the keys at start-up: files, modality, steps, jitter, and refuses a profile without
     calibrations.
@@ -1014,7 +1025,8 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
 | `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
 | `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target |
-| `tests/test_sensor_profile.py` | sensor-profile augmentation: config errors; the region mask matches the canvas through the native, `fit` 4- and 9-tile mosaics and follows rotation / zoom; padding untouched; training only; `profile_prob` 0 / 1 with mixup; seeded samples identical; curated per-dataset calibrations with a missing one logged and skipped; the mixed loader keeps every label; `tools/calibrate_curated.py` writes and resumes; a fixed-image case shared with the annotation software (exact hash with the same OpenCV / NumPy, statistics within tolerance otherwise) |
+| `tests/test_sensor_profile.py` | sensor-profile augmentation: config errors; the region mask matches the canvas through the native, `fit` 4- and 9-tile mosaics and follows rotation / zoom; padding untouched; training only; `profile_prob` 0 / 1 with mixup; seeded samples identical; curated per-dataset calibrations with a missing one logged and skipped; the mixed loader keeps every label; `tools/calibrate_curated.py` writes and resumes; fixed-image cases shared with the annotation software, formats 1 and 3 (exact hash with the same OpenCV / NumPy, statistics within tolerance otherwise); start-up warnings for stale calibrations and profiles |
+| `tests/test_sensor_real_frames.py` | sensor-profile augmentation on real footage (`tests/data/real_frames`, CC BY 3.0, credits there): calibration fills the scales from the law, the blur plan's regression value, and `apply` brings the source's detail curve to the sensor's at s 0.5 and 1 |
 | `tests/test_transfer.py` | `--transfer-head`: 1 -> 6 classes with a class map, 6 -> 1 by name, and one parent into several subclasses from a yaml map file give the checkpoint's box / objectness and mapped class outputs exactly; unmapped classes keep the fresh initialisation; mismatched heads and bad maps refused |
 | `tests/test_iou.py` | IoU helpers without `.prod()`: identical values to the `.prod(2)` versions; no `.prod(` left in the torch loss / metric code |
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; no NaN from saturated scores; no targets on CPU; non-square images; no autograd graph |

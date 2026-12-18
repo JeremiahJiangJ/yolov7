@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from utils import sensor_aug
+
 logger = logging.getLogger(__name__)
 
 STEPS = ('blur', 'noise', 'jpeg', 'tone', 'stripes')
@@ -44,7 +46,7 @@ def _load_json(path, what):
 @dataclass
 class ProfileEntry:
     path: str
-    profile: dict  # the sensor's training profile (format sensor_aug/2; /1 still works)
+    profile: dict  # the sensor's training profile (format sensor_aug/3; /1 and /2 still work)
     weight: float
     source_params: object  # calibration dir (curated: <dataset>.<modality>.json) or file (plain source); None: none
     # (calibrations are sensor-independent: one folder serves every profile)
@@ -151,9 +153,9 @@ class SensorAug:
                     params = json.loads(p.read_text())
                     assert params.get('format', '').startswith('sensor_aug_source/'), \
                         f'{spec.source}: {p} is not a source calibration (format sensor_aug_source/N)'
-                    # calibrations are sensor-independent (format 2); a format-1 file carries the noise gain of the
-                    # sensor it was made with, used only with a profile that has no noise_gain of its own
-                    if params.get('format') == 'sensor_aug_source/1':
+                    # a calibration made by an older sensor_aug (format 1: no version; format 2: version 1) still
+                    # works, with the old measurements (edges in quadrature, no detail curves): warned once below
+                    if int(params.get('version') or 0) < sensor_aug.VERSION:
                         old_fits.add(str(p.parent))
                     got[i] = params
                 else:
@@ -192,8 +194,28 @@ class SensorAug:
                            f'comes out weaker than the sensor\'s after JPEG. Download this sensor\'s profile again from '
                            f'the annotation software ("Download for training" adds noise_gain)')
         if old_fits:
-            logger.info(f'{prefix}sensor_profile: format-1 calibrations in {", ".join(sorted(old_fits))} (no tone '
-                        f'statistics; re-run tools/calibrate_curated.py for the tone step)')
+            logger.warning(f'{prefix}sensor_profile: calibrations made with an older sensor_aug in '
+                           f'{", ".join(sorted(old_fits))}: they still load, but measure the source with the old '
+                           f'method (blur from edge widths only, which under-blurs by ~20%). Recalibrate: '
+                           f'tools/calibrate_curated.py --out <new folder> (or --overwrite)')
+        no_detail = [e.name for e in spec.entries if not e.profile.get('detail')]
+        if no_detail and 'blur' in spec.steps:
+            logger.warning(f'{prefix}sensor_profile {", ".join(no_detail)}: no detail curve in the profile (made '
+                           f'before format sensor_aug/3), so the blur comes from edge widths only. Download this '
+                           f'sensor\'s profile again from the annotation software')
+        if 'blur' in spec.steps:  # the two blur estimates, at s = 1, where they disagree beyond scene content
+            for e, got in zip(spec.entries, self.params):
+                bad = []
+                for i, params in got.items():
+                    bp = sensor_aug.blur_plan(e.profile, params, 1.0)
+                    if bp['disagree']:
+                        bad.append(f'{"(this source)" if keys[i] is None else keys[i]} (detail {bp["detail"]:.2f}, '
+                                   f'edges {bp["edges"][0]:.2f}/{bp["edges"][1]:.2f})')
+                if bad:
+                    logger.info(f'{prefix}sensor_profile {e.name}: blur sigma at s=1 from the detail curve vs edge '
+                                f'widths differ beyond what scene content explains for {len(bad)} dataset(s); the '
+                                f'detail curve is used (edges under-read added blur): {", ".join(bad[:10])}'
+                                f'{" ..." if len(bad) > 10 else ""}')
         for n, ks in missing.items():  # once, at start-up
             logger.warning(f'{prefix}sensor_profile {n}: no calibration for {len(ks)} dataset(s), their frames get no '
                            f'profile: {", ".join(ks[:30])}{" ..." if len(ks) > 30 else ""}')
@@ -214,7 +236,6 @@ class SensorAug:
         """The sensor's look on a final training image (uint8 BGR); mask: per-pixel id (PAD_ID: padding), None: the
         whole image is the first calibrated id. s: the total scale from the source's pixels to the sample's (load
         resize x random_perspective zoom). Draws from Python's random (seeded like the other augmentations)."""
-        from utils import sensor_aug
         rng = np.random.default_rng(random.getrandbits(64))
         k = int(rng.choice(len(self.weights), p=self.weights)) if len(self.weights) > 1 else 0
         params = self.params[k]
