@@ -2,7 +2,8 @@
 
 For every curated source of a train_sources data yaml, one calibration per dataset of its selection (and the source's
 modality): the dataset's own blur and noise after the training pipeline's rescale at each scale s, its files' JPEG
-quality, and, with a profile, the noise gain through JPEG and the tone fit (utils/sensor_aug.py: calibrate()). Written
+quality and its tone statistics (utils/sensor_aug.py: calibrate()). Calibrations do not depend on the sensor: one
+folder serves every profile (a profile only adds a "stored below the sensor's JPEG quality" note). Written
 to <out>/<dataset>.<modality>.json, the names training looks up through profile_source_params: <out>. Plain (path:)
 sources give <out>/<source name>.json.
 
@@ -11,8 +12,7 @@ calibration describes exactly what the model sees. Exhaustive by default (every 
 per CPU core. Resumable: a dataset whose file exists is skipped (--overwrite redoes it); each file is written when its
 dataset is done.
 
-  python tools/calibrate_curated.py --data data/mixed/curated_pretrain.yaml --profile profiles/camA.json \\
-      --out calib/camA
+  python tools/calibrate_curated.py --data data/mixed/curated_pretrain.yaml --out calib
 """
 import argparse
 import copy
@@ -47,8 +47,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--data', required=True, help='train_sources data yaml')
     ap.add_argument('--out', required=True, help='output folder (profile_source_params: in the data yaml)')
-    ap.add_argument('--profile', help="the sensor's training profile JSON (default: the source's sensor_profile, if it "
-                                      "has exactly one); adds the noise gain through JPEG and the tone fit")
+    ap.add_argument('--profile', help="optional, report only: a sensor's training profile JSON (default: the "
+                                      "source's first sensor_profile): notes datasets stored below its JPEG quality")
     ap.add_argument('--source', nargs='*', help='sources to calibrate (default: those with sensor_profile; if none '
                                                 'has one, the curated sources; if none, every source but the target)')
     ap.add_argument('--datasets', nargs='*', help='only these datasets of curated sources')
@@ -78,12 +78,7 @@ def main(argv=None):
     for src in srcs:
         prof = fixed
         if prof is None and src.sensor is not None:
-            if len(src.sensor.entries) > 1:
-                sys.exit(f'error: source "{src.name}" has {len(src.sensor.entries)} profiles: give --profile and '
-                         f'--out per profile (each profile\'s noise gain and tone fit are its own)')
-            prof = src.sensor.entries[0].profile
-        if prof is None:
-            print(f'[{src.name}] no profile: blur, noise and JPEG quality only (no noise gain or tone fit)')
+            prof = src.sensor.entries[0].profile  # report only: the calibration itself does not depend on it
         modality = src.curated.modality if src.curated is not None else None
         pm = (prof or {}).get('modality')
         if modality and pm and pm != modality:

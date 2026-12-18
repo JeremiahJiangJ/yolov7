@@ -44,9 +44,10 @@ def _load_json(path, what):
 @dataclass
 class ProfileEntry:
     path: str
-    profile: dict  # the sensor's training profile (format sensor_aug/1)
+    profile: dict  # the sensor's training profile (format sensor_aug/2; /1 still works)
     weight: float
     source_params: object  # calibration dir (curated: <dataset>.<modality>.json) or file (plain source); None: none
+    # (calibrations are sensor-independent: one folder serves every profile)
 
     @property
     def name(self):
@@ -140,7 +141,7 @@ class SensorAug:
         index = {k: i for i, k in enumerate(keys)}
         self.keys = keys
         self.params = []  # per entry: {id: params}
-        missing = {}
+        missing, old_fits = {}, set()
         for e in spec.entries:
             got = {}
             for i, k in enumerate(keys):
@@ -148,11 +149,11 @@ class SensorAug:
                 if p is not None and p.is_file():
                     params = json.loads(p.read_text())
                     assert params.get('format', '').startswith('sensor_aug_source/'), \
-                        f'{spec.source}: {p} is not a source calibration (format sensor_aug_source/1)'
-                    if params.get('profile') and e.profile.get('sensor') and params['profile'] != e.profile['sensor']:
-                        logger.warning(f'{prefix}sensor_profile: {p.name} was calibrated against profile '
-                                       f'{params["profile"]!r}, used with {e.profile["sensor"]!r} (its noise gain and '
-                                       f'tone fit belong to the other sensor: re-run tools/calibrate_curated.py)')
+                        f'{spec.source}: {p} is not a source calibration (format sensor_aug_source/N)'
+                    # calibrations are sensor-independent (format 2); a format-1 file carries the noise gain of the
+                    # sensor it was made with, used only with a profile that has no noise_gain of its own
+                    if params.get('format') == 'sensor_aug_source/1':
+                        old_fits.add(str(p.parent))
                     got[i] = params
                 else:
                     missing.setdefault(e.name, []).append('(this source)' if k is None else str(k))
@@ -170,6 +171,14 @@ class SensorAug:
         names = ', '.join(f'{e.name} (w {e.weight:g})' for e in spec.entries)
         logger.info(f'{prefix}sensor_profile {names}: prob {spec.prob:g}, steps {list(spec.steps)}, jitter '
                     f'{list(spec.jitter)}; {covered:.1%} of the items have a calibration')
+        no_gain = [e.name for e in spec.entries if not e.profile.get('noise_gain')]
+        if no_gain:
+            logger.warning(f'{prefix}sensor_profile {", ".join(no_gain)}: no noise_gain in the profile (made before '
+                           f'format sensor_aug/2): the calibration\'s (format 1) or 1 is used; download the profile '
+                           f'again for its own')
+        if old_fits:
+            logger.info(f'{prefix}sensor_profile: format-1 calibrations in {", ".join(sorted(old_fits))} (no tone '
+                        f'statistics; re-run tools/calibrate_curated.py for the tone step)')
         for n, ks in missing.items():  # once, at start-up
             logger.warning(f'{prefix}sensor_profile {n}: no calibration for {len(ks)} dataset(s), their frames get no '
                            f'profile: {", ".join(ks[:30])}{" ..." if len(ks) > 30 else ""}')
