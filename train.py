@@ -30,6 +30,7 @@ from utils.datasets import create_dataloader, rebuild_loader, parse_resize, dele
     DEFAULT_LABEL_FOLDER
 from utils.mixed_data import MixedConfig, is_mixed, create_mixed_dataloader, create_val_dataloader, usage_totals, \
     usage_report, measure_sources
+from utils.sensor_profile import parse_sensor
 from utils.distill import Distiller
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
@@ -349,7 +350,8 @@ def train(hyp, opt, device, tb_writer=None):
                                                 invert_border=data_dict.get('inversion_border'),
                                                 gray_prob=data_dict.get('to_gray', 0.0),
                                                 jpeg_prob=data_dict.get('jpeg_prob', 0.0),
-                                                jpeg_quality=data_dict.get('jpeg_quality'))
+                                                jpeg_quality=data_dict.get('jpeg_quality'),
+                                                sensor_profile=parse_sensor(data_dict, 'train'))
         data_signature = None
     mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class
     nb = len(dataloader)  # number of batches

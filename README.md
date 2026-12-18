@@ -49,11 +49,12 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | Select `best.pt` on mAP@.5 | `--fitness-metric-weights 0 0 1 0` | [6](#6-evaluation-and-fitness) |
 | Keep small objects at their pixel size | `resize: native` in the data yaml, `scale_min` / `scale_max` in the hyp | [9](#9-native-scale-loading-and-augmentation) |
 | Weights for a generalist / fine-tuning mix | `tools/propose_weights.py --purpose ...` | [8](#proposing-weights-toolspropose_weightspy) |
-| Rare classes | `tools/class_audit.py`, then `repeat_factor_threshold:` in the data yaml, `--freq-groups` to evaluate | [10](#10-repeat-factor-sampling), [13](#13-tools-scripts-and-example-configs) |
+| Rare classes | `tools/class_audit.py`, then `repeat_factor_threshold:` in the data yaml, `--freq-groups` to evaluate | [10](#10-repeat-factor-sampling), [14](#14-tools-scripts-and-example-configs) |
 | A bigger model to guide tiny | `--teacher yolov7.pt` | [11](#11-knowledge-distillation) |
 | IR white-hot and black-hot | `px_inversion_prob:` + `inversion_border:` in the data yaml, `test.py --invert` | [12](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) |
 | RGB data supplementing IR | `to_gray: 1.0` on the RGB source | [12](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) |
 | Compressed camera / video-link frames, clean training data | `jpeg_prob:` + `jpeg_quality:` on the clean sources | [12](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) |
+| Open-source / curated data to look like your sensor (blur, noise, JPEG measured on it) | `sensor_profile:` + `profile_source_params:` on those sources, `tools/calibrate_curated.py` | [13](#13-sensor-profile-augmentation) |
 | Curated open-source vehicles (the data curation repo) | a `type: curated` source | [8](#curated-open-source-data-type-curated) |
 | Start from a model with other classes | `--transfer-head`, `--class-map OLD=NEW` | [7](#7-training-recipe-options) |
 
@@ -73,13 +74,14 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | 10 | [Repeat-factor sampling for rare classes](#10-repeat-factor-sampling) | `repeat_factor_threshold:` in the data yaml | `utils/mixed_data.py`, `utils/datasets.py` |
 | 11 | [Knowledge distillation](#11-knowledge-distillation) | `--teacher`, `--distill-weight` | `utils/distill.py`, `train.py`, `train_aux.py` |
 | 12 | [IR polarity inversion, grayscale and JPEG compression](#12-ir-polarity-inversion-grayscale-and-jpeg-compression) | `px_inversion_prob:` + `inversion_border:`, `to_gray:`, `jpeg_prob:` + `jpeg_quality:` in the data yaml; `test.py --invert` | `utils/datasets.py`, `utils/mixed_data.py`, `test.py` |
-| 13 | [Tools, scripts and example configs](#13-tools-scripts-and-example-configs) | | `tools/class_audit.py`, `tools/propose_weights.py`, `scripts/`, `data/mixed/` |
+| 13 | [Sensor-profile augmentation](#13-sensor-profile-augmentation) | `sensor_profile:` + `profile_source_params:` in the data yaml, `tools/calibrate_curated.py` | `utils/sensor_aug.py`, `utils/sensor_profile.py`, `utils/datasets.py`, `tools/calibrate_curated.py` |
+| 14 | [Tools, scripts and example configs](#14-tools-scripts-and-example-configs) | | `tools/class_audit.py`, `tools/propose_weights.py`, `scripts/`, `data/mixed/` |
 
 Also: [Behaviour changes without new flags](#behaviour-changes-without-new-flags), [What was tested](#what-was-tested),
 [Known limitations](#known-limitations), [Citation](#citation).
 
-`train.py` has every feature. `train_aux.py` (W6 / E6 / D6 / E6E models with auxiliary heads) has 1-6, 11 and 12 (with a
-stock data yaml) and `--transfer-head`, not 4's automatic cache deletion, the rest of 7, 8, 9 or 10.
+`train.py` has every feature. `train_aux.py` (W6 / E6 / D6 / E6E models with auxiliary heads) has 1-6, 11, 12 and 13
+(with a stock data yaml) and `--transfer-head`, not 4's automatic cache deletion, the rest of 7, 8, 9 or 10.
 
 ---
 
@@ -356,6 +358,8 @@ Per-source keys (most can also be set at the top level as the default for every 
 | `to_gray` | top-level, else 0 (off) | chance a training frame is converted to gray (3 equal channels), e.g. `1.0` for RGB frames supplementing IR. `1.0` also converts the source's val frames (section 12) |
 | `jpeg_prob` | top-level, else 0 (off) | chance a training frame is JPEG re-encoded, at a random quality in `jpeg_quality`, e.g. clean synthetic or open-source frames when the cameras compress theirs (section 12). Validation is never compressed |
 | `jpeg_quality` | top-level, else `[30, 95]` | `[low, high]`: the quality (1 worst - 100 best) is drawn uniformly from this range per frame; one number for a fixed quality |
+| `sensor_profile` | none (off); per source only | a sensor's training profile (JSON from the annotation software), or a list of `{profile, weight, source_params}`: the sensor's measured blur, noise and JPEG on the final training samples, adding only what the source lacks (section 13). Not with `jpeg_prob` |
+| `profile_prob`, `profile_source_params`, `profile_steps`, `profile_jitter` | top-level, else 0.8, required, `[blur, noise, jpeg]`, `[0.75, 1.25]` | chance a sample gets the profile; the folder of calibrations from `tools/calibrate_curated.py`; the steps (also `tone`, `stripes`); the random strength factor range (section 13) |
 | `label_folder` | top-level, else `--label-folder-name` | label folder next to `images` |
 | `cache_images` | target: `--cache-images`, others: off | cache this source's images in RAM |
 | `simulated` | `false` | marks a simulated (synthetic) source for `tools/propose_weights.py` (fixed share, never the target); training ignores it |
@@ -831,13 +835,113 @@ and `0.5`), against 16-19% with the border set to 0.
 
 ---
 
-## 13. Tools, scripts and example configs
+## 13. Sensor-profile augmentation
+
+**Purpose.** Open-source and curated data rarely looks like your sensor. It is often sharper, less noisy, or
+compressed differently. The annotation software measures a sensor's look as a *training profile*: edge sharpness
+across x and y, noise per brightness level (with its texture and colour speckle), and the JPEG quality spread, plus
+optional tone and stripes. This augmentation puts that look on the training samples of the sources you choose.
+
+It adds **only what the source lacks**. For each source dataset (and modality), a calibration file records the
+dataset's own blur and noise after the training pipeline's rescale by s. The augmentation then adds
+sqrt(sensor² − source(s)²) blur per axis and (sensor − source(s)) noise variance, both times a random factor in
+`profile_jitter`. Last comes one JPEG pass at a quality drawn from the sensor's deciles, skipped when every dataset in
+the sample is already stored below that quality. `utils/sensor_aug.py` is vendored unchanged from the annotation
+software, so both sides compute the same thing.
+
+**Usage.**
+
+1. Export the sensor's training profile from the annotation software (`profile_for_training`, format
+   `sensor_aug/1`). It is one JSON per sensor and modality.
+2. Calibrate the sources once per profile. This reads the training selection's tiles (the windows training reads,
+   already clipped to `valid_region`). It is exhaustive by default, uses one process per core, and is resumable
+   (finished datasets are skipped):
+
+   ```shell
+   python tools/calibrate_curated.py --data data/mixed/curated_pretrain.yaml --profile profiles/camA.rgb.json \
+       --out calib/camA            # writes calib/camA/<dataset>.<modality>.json (plain sources: <source>.json)
+   python tools/calibrate_curated.py ... --dry-run     # what would be calibrated, and how many frames
+   ```
+
+   Sources calibrated: those with `sensor_profile`, else the curated sources, else every source but the target
+   (`--source a b` to choose). `--n 2000` samples 2000 frames per dataset instead of reading all of them. Time: about 0.7 s per
+   1024 x 768 frame per core (6 scales), plus a few seconds per dataset for the noise loop through JPEG.
+   Calibrations depend on the profile (noise gain, tone fit), so use one `--out` folder per profile.
+3. Set the keys on the sources it should change. Never set them on the sensor's own data:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `sensor_profile` | off | profile JSON path, or a list `[{profile: a.json, weight: 2, source_params: calib/a}, ...]` (one profile drawn per sample, by weight). Per source only: never on the sensor's own data. The profile's `modality` must match a curated source's |
+| `profile_source_params` | required | folder of calibrations: curated sources look up `<dataset>.<modality>.json`, plain sources `<source name>.json` (or name the file itself). Datasets without a file get no profile; their names are logged once at start-up |
+| `profile_prob` | 0.8 | chance a training sample gets the profile (the rest stay as they are) |
+| `profile_steps` | `[blur, noise, jpeg]` | any of `blur`, `noise`, `jpeg`, `tone` (lightness histogram and colour cast matched to the sensor), `stripes` (fixed-pattern row / column noise). Vignetting is never applied |
+| `profile_jitter` | `[0.75, 1.25]` | random factor on the added blur and noise, per sample |
+
+`profile_*` keys can also be set at the top level as defaults. A stock `train:` yaml takes all of them at the top
+level.
+
+```yaml
+profile_source_params: calib/camA      # top-level default for the sources below
+train_sources:
+  - name: camA                         # the sensor itself: no profile
+    path: /data/camA/images/train
+    val: /data/camA/images/val
+    target: true
+    weight: 40
+  - name: open_vehicles
+    type: curated
+    root: /raid/curated_dataset
+    variant: bal50
+    modality: rgb
+    weight: 60
+    sensor_profile: profiles/camA.rgb.json
+    profile_prob: 0.8
+```
+
+- The profile goes on **last**: after mosaic, zoom, mixup, HSV and paste-in, and before flips. Everything it measures
+  lives on the sensor's pixel grid: blur in pixels, noise per pixel, JPEG's 8 x 8 blocks. A real sensor has the same
+  per-pixel look whatever an object's scale.
+- s is the total scale from the source's pixels to the sample's: the load resize (1 for `native`, the factor, or
+  each image's own factor for `fit`, averaged over the sample's pixels) times the zoom of `random_perspective`.
+  Outside the calibrated range (0.5 to 1.6), the nearest end is used.
+- Mosaic cells keep their own dataset's calibration (a region mask, warped with the image). Grey padding is never
+  touched. With mixup, the dominant mosaic's mask is used. Paste-in objects take the calibration of the pixels they
+  land on.
+- `jpeg_prob` and `sensor_profile` on the same source are refused, because both compress. Validation and test data
+  are never changed.
+- Cost: one blur, noise and JPEG pass per dataset present in the sample, on the whole image. That is about 25 ms per
+  dataset at 640 x 640 and about 90 ms at 1280 x 1280, per CPU core. A curated mosaic with tiles from 4 datasets
+  costs about 4x that. Watch GPU utilisation, and lower `profile_prob` or add workers if the loader falls behind.
+- Check the result with `tools/inspect_sample.py` (it builds samples with the profile) next to real sensor frames.
+
+**Implementation.**
+- `utils/sensor_aug.py` is vendored unchanged from the annotation software (`apply`, `calibrate`, the estimators).
+  Update it by copying the new version over; its file formats are versioned (`sensor_aug/1`, `sensor_aug_source/1`).
+- `utils/sensor_profile.py`:
+  - `parse_sensor` validates the keys at start-up: files, modality, steps, jitter, and refuses a profile without
+    calibrations.
+  - `SensorSpec.bind` gives each item a region-mask id (its dataset; 255 means no calibration) and logs the missing
+    datasets.
+  - `SensorAug.apply` draws a profile and a NumPy generator from Python's `random`, so seeded runs stay reproducible.
+  - `Meta` carries the mask, the zoom and the load scales through the pipeline.
+- `utils/datasets.py`:
+  - `__getitem__` decides per sample (`profile_prob`) and builds a `Meta` only then.
+  - `_paste` (native mosaics and crops), `load_mosaic` / `load_mosaic9` (`fit`) and the letterbox path write the mask.
+  - `random_perspective` warps it (nearest neighbour, outside = 255) and records s.
+  - The profile is applied after paste-in.
+  - `CuratedImagesAndLabels.sensor_keys` gives each item's dataset.
+  - With the keys absent no random number is drawn, so stock runs are unchanged.
+- `tools/calibrate_curated.py` groups each curated selection by dataset and calls `sensor_aug.calibrate` with the
+  tiles' windows. Each file is written atomically when its dataset is done.
+
+## 14. Tools, scripts and example configs
 
 | Path | What |
 |---|---|
 | `tests/`, `.github/workflows/tests.yml` | Test suite and its CI workflow ([What was tested](#what-was-tested)) |
 | `tools/class_audit.py` | Class x size audit from label files and image headers (see below) |
 | `tools/inspect_sample.py` | Shows how training loads one image: its label file, the labels training uses (cache), its size as cached and loaded, the frame with its labels drawn, and augmented samples built around it (for an object that looks unlabelled in `train_batch*.jpg`) |
+| `tools/calibrate_curated.py` | Calibrates source datasets for the sensor-profile augmentation: one file per curated dataset and modality (or per plain source), exhaustive and resumable (section 13) |
 | `tools/propose_weights.py` | Proposes `train_sources` weights for a purpose (generalist, balanced, finetune, specialist), as shares of the samples, frames loaded or objects, with a fixed share for simulated sources (section 8) |
 | `python -m utils.mixed_data` | Dry run of a multi-source config: the data plan without training (section 8) |
 | `cfg/training/yolov7-tiny-p2.yaml` | yolov7-tiny with a fourth, stride-4 (P2) output for small objects: 6.05M parameters, 14.6 GFLOPs at 640 (stock 13.0), 4x the predictions before NMS. Layers 0-76 equal yolov7-tiny's, so `yolov7-tiny.pt` transfers to all but the P2 branch and the detection layer; the objectness loss weights become P2-P5 [4, 4, 1, 0.4] (`utils/loss.py: obj_balance`) |
@@ -904,6 +1008,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
 | `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
 | `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target |
+| `tests/test_sensor_profile.py` | sensor-profile augmentation: config errors; the region mask matches the canvas through the native, `fit` 4- and 9-tile mosaics and follows rotation / zoom; padding untouched; training only; `profile_prob` 0 / 1 with mixup; seeded samples identical; curated per-dataset calibrations with a missing one logged and skipped; the mixed loader keeps every label; `tools/calibrate_curated.py` writes and resumes; a fixed-image case shared with the annotation software (exact hash with the same OpenCV / NumPy, statistics within tolerance otherwise) |
 | `tests/test_transfer.py` | `--transfer-head`: 1 -> 6 classes with a class map, 6 -> 1 by name, and one parent into several subclasses from a yaml map file give the checkpoint's box / objectness and mapped class outputs exactly; unmapped classes keep the fresh initialisation; mismatched heads and bad maps refused |
 | `tests/test_iou.py` | IoU helpers without `.prod()`: identical values to the `.prod(2)` versions; no `.prod(` left in the torch loss / metric code |
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; no NaN from saturated scores; no targets on CPU; non-square images; no autograd graph |
@@ -938,6 +1043,10 @@ GPUs were not available):
 - Resumed runs are not bit-identical to uninterrupted ones (fp16 checkpoints).
 - `--evolve` is untested with the new options, and `--fitness-area-weights` is refused with it.
 - Repeat-factor sampling is only available through a multi-source data yaml (a single source works).
+- Sensor-profile augmentation: tested on synthetic frames and stub profiles, not yet on a real profile or the real
+  curated data; check `tools/inspect_sample.py` samples against real sensor frames before a long run. Calibration
+  reads files with OpenCV (`cv2.imdecode`), training with PIL (`utils/curated.py: read_window`): for JPEGs with an
+  EXIF rotation and for 16-bit files the two can differ, so those datasets' calibrations are approximate.
 - Curated sources: tested on a synthetic `curated_dataset/` built to the curation repo's schema, not on the real one
   (check the logged selection sizes against the repo's report first). Samples with ignore regions are skipped, not
   masked. `variant:` uses a copy of the repo's variant list: set `curation_repo:` if the repo's list changed.

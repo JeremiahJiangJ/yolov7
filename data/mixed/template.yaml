@@ -40,6 +40,11 @@ label_folder: labels    # /dir/images/x.jpg -> /dir/<label_folder>/x.txt
 # jpeg_quality: [30, 95]         # quality range drawn per frame (1 worst - 100 best); one number for a fixed quality
 # px_inversion_prob: 0.5         # IR: chance a training frame is inverted; needs inversion_border (section 12)
 # inversion_border: {top: 0, bottom: 0, left: 0, right: 0}   # border px left un-inverted (original frame)
+# Sensor-profile augmentation (section 13): defaults for the sources that set sensor_profile (set that per source)
+# profile_source_params: calib/camC  # calibrations from tools/calibrate_curated.py (<dataset>.<modality>.json)
+# profile_prob: 0.8                  # chance a sample of such a source gets the sensor's blur / noise / JPEG
+# profile_steps: [blur, noise, jpeg] # also: tone, stripes
+# profile_jitter: [0.75, 1.25]       # random strength factor per sample
 
 # --- Sources -----------------------------------------------------------------------------------------------------------
 # weight: training share (relative, normalised): 30 / 40 / 30 = 30% / 40% / 30% of the training samples.
@@ -112,6 +117,10 @@ train_sources:
   #   share_final: 0.05                                          #   sources share --sim-share; share_final: fade to
   #   val: {split: val, eval_variant: dedup_noleak, max_samples: 5000}   # optional, reported only
   #   test: {eval_variant: dedup_noleak}                         # optional: the test split, once after training
+  #   sensor_profile: profiles/camC.rgb.json                     # optional: camera C's measured look on these frames
+  #   profile_source_params: calib/camC                          #   (section 13; calibrate first:
+  #                                                              #   python tools/calibrate_curated.py --data <this yaml>
+  #                                                              #     --profile profiles/camC.rgb.json --out calib/camC)
 
 # --- Weight schedule (optional) ----------------------------------------------------------------------------------------
 # The weights above apply from the start. Front-loaded: broad mix first so the large sources are covered, then shift

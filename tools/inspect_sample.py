@@ -24,6 +24,7 @@ import utils.general  # noqa: F401 (import order: utils.general before utils.met
 from utils.datasets import DEFAULT_LABEL_FOLDER, LoadImagesAndLabels, _load_image, exif_size, img2label_paths
 from utils.general import xywhn2xyxy
 from utils.mixed_data import MixedConfig, measure_datasets
+from utils.sensor_profile import parse_sensor
 from utils.plots import plot_images
 
 
@@ -52,7 +53,8 @@ def main():
         names = [s.name for s in cfg.sources]
     else:
         datasets = [LoadImagesAndLabels(data['train'], opt.img_size, 16, augment=True, hyp=hyp,
-                                        label_folder_name=opt.label_folder_name)]
+                                        label_folder_name=opt.label_folder_name,
+                                        sensor_profile=parse_sensor(data, 'train'))]
         names = ['train']
     hits = [(k, i, p) for k, (d, nm) in enumerate(zip(datasets, names)) if opt.source in (None, nm)
             for i, p in enumerate(d.img_files) if opt.image in p]

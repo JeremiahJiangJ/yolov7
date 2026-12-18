@@ -36,6 +36,7 @@ from torch.utils.data import Dataset, Sampler
 from utils.datasets import STAT_SAMPLES, STAT_IMAGES, STAT_LABELS
 from utils.datasets import LoadImagesAndLabels, InfiniteDataLoader, DEFAULT_LABEL_FOLDER, parse_resize, parse_inversion, \
     parse_jpeg, create_dataloader
+from utils.sensor_profile import SENSOR_KEYS, parse_sensor
 from utils.torch_utils import torch_distributed_zero_first
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ class Source:
     to_gray: float = 0.0  # chance a training frame is converted to gray (1: always, in validation too)
     jpeg_prob: float = 0.0  # chance a training frame is JPEG re-encoded (utils.datasets.jpeg_compress())
     jpeg_quality: object = None  # [low, high] quality range (utils.datasets.parse_jpeg()); None: the default
+    sensor: object = None  # sensor-profile augmentation (utils.sensor_profile.SensorSpec); None: off
     cache_images: Optional[bool] = None  # None: target follows --cache-images, other sources are not cached
     label_folder: Optional[str] = None  # None: --label-folder-name
     cache_path: Optional[str] = None  # train labels cache file or dir; None: next to the labels
@@ -132,6 +134,7 @@ class MixedConfig:
             'repeat_factor_threshold', 'px_inversion_prob', 'inversion_border', 'to_gray', 'jpeg_prob',
             'jpeg_quality', 'cache_images', 'label_folder', 'cache_path', 'val_cache_path',
             'test',  # the final test set, reported once after training (never fitness)
+            *SENSOR_KEYS,  # sensor-profile augmentation (utils/sensor_profile.py)
             'simulated', 'share', 'share_final'}  # tools/propose_weights.py only
     # type: curated sources (utils/curated.py) take root: and selection keys instead of path: / label_folder:
 
@@ -150,6 +153,8 @@ class MixedConfig:
         default_gray = float(data_dict.get('to_gray', 0.0))
         default_jpeg, default_jpeg_q = data_dict.get('jpeg_prob', 0.0), data_dict.get('jpeg_quality')
         default_label_folder = data_dict.get('label_folder') or label_folder_name
+        assert 'sensor_profile' not in data_dict, \
+            'sensor_profile goes on the sources it applies to (never the sensor\'s own data), not at the top level'
         self.sources = []
         for i, s in enumerate(srcs):
             name = str(s.get('name', f'source{i}'))
@@ -180,11 +185,14 @@ class MixedConfig:
                 cache_images=s.get('cache_images'),
                 label_folder=s.get('label_folder') or default_label_folder, cache_path=s.get('cache_path'),
                 val_cache_path=s.get('val_cache_path')))
+            self.sources[-1].sensor = parse_sensor(s, name, data_dict, curated.modality if curated else None)
         for src in self.sources:  # fail early: inversion needs a border
             try:
                 parse_inversion(src.px_inversion_prob, src.inversion_border)
                 assert 0 <= src.to_gray <= 1, f'to_gray must be in [0, 1], got {src.to_gray}'
                 src.jpeg_prob, src.jpeg_quality = parse_jpeg(src.jpeg_prob, src.jpeg_quality)
+                assert src.sensor is None or not src.jpeg_prob, \
+                    'sensor_profile and jpeg_prob both compress frames: use one (sensor_profile has its own JPEG step)'
             except AssertionError as e:
                 raise AssertionError(f'train_sources "{src.name}": {e}') from None
         self.names = [s.name for s in self.sources]
@@ -564,7 +572,7 @@ def create_mixed_dataloader(cfg, imgsz, batch_size, stride, opt, hyp=None, cache
                                                 invert_prob=src.px_inversion_prob,
                                                 invert_border=src.inversion_border,
                                                 gray_prob=src.to_gray, jpeg_prob=src.jpeg_prob,
-                                                jpeg_quality=src.jpeg_quality))
+                                                jpeg_quality=src.jpeg_quality, sensor_profile=src.sensor))
     dataset = MixedDataset(datasets, cfg.names, cfg.target_idx)
     # Repeat-factor sampling: sampled frames (sampler streams) and mosaic / mixup / paste-in partners (dataset) are
     # both drawn in proportion to the repeat factors
@@ -690,7 +698,8 @@ def measure_datasets(cfg, hyp, img_size):
                                resize=src.resize, fg_crop_prob=src.fg_crop_prob,
                                mosaic_max_cells=src.mosaic_max_cells, cache_path=src.cache_path,
                                invert_prob=src.px_inversion_prob, invert_border=src.inversion_border,
-                               gray_prob=src.to_gray, jpeg_prob=src.jpeg_prob, jpeg_quality=src.jpeg_quality)
+                               gray_prob=src.to_gray, jpeg_prob=src.jpeg_prob, jpeg_quality=src.jpeg_quality,
+                               sensor_profile=src.sensor)
                 for src in cfg.sources]
     for d, src in zip(datasets, cfg.sources):  # partners by repeat factor, as in training
         if src.repeat_factor_threshold > 0:

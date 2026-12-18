@@ -26,6 +26,7 @@ from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader, DEFAULT_LABEL_FOLDER
+from utils.sensor_profile import parse_sensor
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr
@@ -279,7 +280,8 @@ def train(hyp, opt, device, tb_writer=None):
                                             invert_border=data_dict.get('inversion_border'),
                                             gray_prob=data_dict.get('to_gray', 0.0),
                                             jpeg_prob=data_dict.get('jpeg_prob', 0.0),
-                                            jpeg_quality=data_dict.get('jpeg_quality'))
+                                            jpeg_quality=data_dict.get('jpeg_quality'),
+                                            sensor_profile=parse_sensor(data_dict, 'train'))
     mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class
     nb = len(dataloader)  # number of batches
     assert mlc < nc, 'Label class %g exceeds nc=%g in %s. Possible class labels are 0-%g' % (mlc, nc, opt.data, nc - 1)

@@ -36,6 +36,12 @@ train_sources:
     simulated: true
     val: {split: val, eval_variant: dedup_noleak} # the whole val split (no max_samples) for model selection
     test: {eval_variant: dedup_noleak}            # the test split, once on best.pt after training (final_test.txt)
+    # Optional: camera A's measured blur / noise / JPEG on these frames (README.md, section 13). Calibrate first:
+    #   python tools/calibrate_curated.py --data data/mixed/curated_pretrain.yaml --profile profiles/camA.rgb.json \
+    #     --out calib/camA
+    # sensor_profile: profiles/camA.rgb.json
+    # profile_source_params: calib/camA
+    # profile_prob: 0.8
 
   # Your cameras, weight 0: never trained on here, but validated every epoch (source_results.txt) to see how the
   # pretraining transfers. Remove to save validation time.

@@ -41,6 +41,7 @@ import numpy as np
 from PIL import Image
 
 from utils.datasets import LoadImagesAndLabels, DEFAULT_LABEL_FOLDER
+from utils.sensor_profile import SENSOR_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,7 @@ def parse_source(s, name='curated', with_test=False):
     final test after training, test.py --task test), (train, val, test)."""
     extra = {'name', 'weight', 'target', 'val', 'test', 'resize', 'fg_crop_prob', 'mosaic_max_cells',
              'repeat_factor_threshold', 'px_inversion_prob', 'inversion_border', 'to_gray', 'jpeg_prob',
-             'jpeg_quality', 'cache_images', 'simulated', 'share', 'share_final'}
+             'jpeg_quality', 'cache_images', 'simulated', 'share', 'share_final', *SENSOR_KEYS}
     unknown = set(s) - SOURCE_KEYS - extra
     assert not unknown, f'curated source "{name}": unknown keys {sorted(unknown)} (curated sources take ' \
                         f'{sorted(SOURCE_KEYS)} and {sorted(extra)})'
@@ -458,6 +459,9 @@ class CuratedImagesAndLabels(LoadImagesAndLabels):
         self.cache_file = f'(curated, no label cache) {sel.spec.root}'
         self._window = {i: (f, w) for i, f, w in zip(sel.ids, sel.files, sel.windows)}  # survives rect sorting
         logger.info(f'{prefix}curated: {sel.summary()}')
+
+    def sensor_keys(self):  # sensor-profile calibrations are per dataset (and modality): <dataset>.<modality>.json
+        return [i.split('/', 1)[0] for i in self.img_files]
 
     def read_image(self, index):
         file, window = self._window[self.img_files[index]]

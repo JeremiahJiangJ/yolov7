@@ -33,6 +33,7 @@ from torchvision.ops import roi_pool, roi_align, ps_roi_pool, ps_roi_align
 from utils.general import check_requirements, xyxy2xywh, xywh2xyxy, xywhn2xyxy, xyn2xy, segment2box, segments2boxes, \
     resample_segments, clean_str
 from utils.torch_utils import torch_distributed_zero_first, seed_worker, torch_load
+from utils.sensor_profile import Meta, PAD_ID
 
 # Parameters
 help_url = 'https://github.com/ultralytics/yolov5/wiki/Train-Custom-Data'
@@ -110,7 +111,7 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
                       rank=-1, world_size=1, workers=8, image_weights=False, quad=False, prefix='', cache_path=None,
                       label_folder_name=DEFAULT_LABEL_FOLDER, seed=None, resize='fit', fg_crop_prob=0.5,
                       mosaic_max_cells=6, invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0,
-                      jpeg_prob=0.0, jpeg_quality=None):
+                      jpeg_prob=0.0, jpeg_quality=None, sensor_profile=None):
     # seed: if not None, seed the sampler, dataloader generator and workers for reproducible data loading
     # Make sure only the first process in DDP process the dataset first, and the following others can use the cache
     with torch_distributed_zero_first(rank):
@@ -134,7 +135,8 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
                                       invert_all=invert_all,
                                       gray_prob=gray_prob,
                                       jpeg_prob=jpeg_prob,
-                                      jpeg_quality=jpeg_quality)
+                                      jpeg_quality=jpeg_quality,
+                                      sensor_profile=sensor_profile)
     dataloader = build_dataloader(dataset, batch_size, rank=rank, world_size=world_size, workers=workers,
                                   image_weights=image_weights, quad=quad, seed=seed)
     return dataloader, dataset
@@ -481,7 +483,8 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
     def __init__(self, path, img_size=640, batch_size=16, augment=False, hyp=None, rect=False, image_weights=False,
                  cache_images=False, single_cls=False, stride=32, pad=0.0, prefix='', cache_path=None,
                  label_folder_name=DEFAULT_LABEL_FOLDER, resize='fit', fg_crop_prob=0.5, mosaic_max_cells=6,
-                 invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0, jpeg_prob=0.0, jpeg_quality=None):
+                 invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0, jpeg_prob=0.0, jpeg_quality=None,
+                 sensor_profile=None):
         self.img_size = img_size
         self.label_folder_name = label_folder_name
         self.resize = parse_resize(resize)  # see parse_resize()
@@ -508,6 +511,11 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                         f' (border top, bottom, left, right: {self.invert_border})')
         if augment and self.jpeg_prob:
             logger.info(f'{prefix}jpeg_prob {self.jpeg_prob:g}, jpeg_quality {list(self.jpeg_quality)}')
+        # Sensor-profile augmentation (utils/sensor_profile.py, README section 13): a SensorSpec, bound to the items
+        # below; training only. Its JPEG step replaces jpeg_prob (both would compress twice)
+        assert sensor_profile is None or not self.jpeg_prob, \
+            f'{prefix}sensor_profile and jpeg_prob both compress frames: use one (sensor_profile has its own JPEG step)'
+        self.sensor = None
         # Usage counters in shared memory (dataloader workers update them, the training loop reads them)
         self.stats = torch.zeros(STAT_ROWS, 4, dtype=torch.int64).share_memory_()
         self.augment = augment
@@ -560,6 +568,15 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                 # e.g. 1280x720 frames give 1280x736, the same input detect.py builds at --img-size 1280)
                 hw = (self.shapes * self.scale).astype(int)[:, ::-1]
                 self.batch_shapes = np.array([np.ceil(hw[bi == i].max(0) / stride) for i in range(nb)]).astype(int) * stride
+
+        if augment and sensor_profile is not None:  # after rect sorting: one region-mask id per item
+            self.sensor = sensor_profile.bind(self.sensor_keys(), prefix)
+            if not self.sensor.active:
+                logger.warning(f'{prefix}sensor_profile: no item has a calibration, the profile is not applied')
+                self.sensor = None
+            elif self.resize == 'fit':
+                logger.info(f'{prefix}sensor_profile with resize: fit: each image is resized by its own factor; the '
+                            f'calibration is looked up at the mean load scale of each sample\'s images')
 
         # Cache images into memory for faster training (WARNING: large datasets may exceed system RAM)
         self.imgs = [None] * n
@@ -671,6 +688,11 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         assert img is not None, 'Image Not Found ' + path
         return img
 
+    def sensor_keys(self):
+        # per item, its sensor-profile calibration key (utils/sensor_profile.py): None = the source's one calibration;
+        # curated sources: the item's dataset
+        return [None] * len(self.img_files)
+
     def expected_images(self):
         # see expected_images_per_sample(); frames at their median size as loaded
         wh = np.median(self.loaded_shapes(), 0) if self.resize != 'fit' else None
@@ -769,28 +791,33 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         index = self.indices[index]  # linear, shuffled, or image_weights
 
         hyp = self.hyp
+        # sensor profile on this sample: meta records the region mask and scales while the sample is built
+        meta = Meta() if self.augment and self.sensor is not None and random.random() < self.sensor.spec.prob else None
         mosaic = self.mosaic and random.random() < hyp['mosaic']
         if mosaic:
             # Load mosaic
             if random.random() < 0.8:
-                img, labels = load_mosaic(self, index)
+                img, labels = load_mosaic(self, index, meta)
             else:
-                img, labels = load_mosaic9(self, index)
+                img, labels = load_mosaic9(self, index, meta)
             shapes = None
 
             # MixUp https://arxiv.org/pdf/1710.09412.pdf
             if random.random() < hyp['mixup']:
+                meta2 = None if meta is None else Meta()
                 if random.random() < 0.8:
-                    img2, labels2 = load_mosaic(self, _partner(self))
+                    img2, labels2 = load_mosaic(self, _partner(self), meta2)
                 else:
-                    img2, labels2 = load_mosaic9(self, _partner(self))
+                    img2, labels2 = load_mosaic9(self, _partner(self), meta2)
                 r = np.random.beta(8.0, 8.0)  # mixup ratio, alpha=beta=8.0
                 img = (img * r + img2 * (1 - r)).astype(np.uint8)
                 labels = np.concatenate((labels, labels2), 0)
+                if meta is not None and r < 0.5:  # the sensor profile follows the dominant mosaic
+                    meta = meta2
 
         elif self.augment and not self.rect and self.resize != 'fit':
             # Native / fixed scale training without mosaic: an img_size crop of the frame, not a downscaled frame
-            img, labels, (h0, w0), (h, w), pad = load_crop(self, index)
+            img, labels, (h0, w0), (h, w), pad = load_crop(self, index, meta)
             shapes = (h0, w0), ((h / h0, w / w0), pad)
 
         else:
@@ -801,6 +828,11 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
             shape = self.batch_shapes[self.batch[index]] if self.rect else self.img_size  # final letterboxed shape
             img, ratio, pad = letterbox(img, shape, auto=False, scaleup=self.augment)
             shapes = (h0, w0), ((h / h0, w / w0), pad)  # for COCO mAP rescaling
+            if meta is not None:  # the frame's area (letterbox's own rounding), padding stays PAD_ID
+                meta.canvas(img.shape)
+                top, left = int(round(pad[1] - 0.1)), int(round(pad[0] - 0.1))
+                meta.mark(self.sensor.ids, index, left, top, left + int(round(w * ratio[0])),
+                          top + int(round(h * ratio[1])), ratio[1] * h / h0)
 
             labels = self.labels[index].copy()
             if labels.size:  # normalized xywh to pixel xyxy format
@@ -815,7 +847,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                                                  scale=hyp['scale'],
                                                  shear=hyp['shear'],
                                                  perspective=hyp['perspective'],
-                                                 scale_range=scale_range(hyp), stats=self.stats_row())
+                                                 scale_range=scale_range(hyp), stats=self.stats_row(), meta=meta)
             
             
             #img, labels = self.albumentations(img, labels)
@@ -838,6 +870,10 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                     if len(sample_labels) == 0:
                         break
                 labels = pastein(img, labels, sample_labels, sample_images, sample_masks)
+
+            # Sensor profile: last, on the final image (its blur, noise and JPEG live on the sensor's pixel grid)
+            if meta is not None:
+                img = self.sensor.apply(img, meta.mask, meta.total_scale())
 
         nL = len(labels)  # number of labels
         row = self.stats_row()
@@ -1032,10 +1068,10 @@ def hist_equalize(img, clahe=True, bgr=False):
     return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR if bgr else cv2.COLOR_YUV2RGB)  # convert YUV image to RGB
 
 
-def load_mosaic(self, index):
-    # loads images in a 4-mosaic
+def load_mosaic(self, index, meta=None):
+    # loads images in a 4-mosaic; meta: utils.sensor_profile.Meta to record the region mask and scales in, or None
     if self.resize != 'fit':
-        return load_mosaic_native(self, index)
+        return load_mosaic_native(self, index, meta)
 
     labels4, segments4 = [], []
     s = self.img_size
@@ -1043,11 +1079,13 @@ def load_mosaic(self, index):
     indices = [index] + _partners(self, 3)  # 3 additional image indices
     for i, index in enumerate(indices):
         # Load image
-        img, _, (h, w) = load_image(self, index)
+        img, (h0, _), (h, w) = load_image(self, index)
 
         # place img in img4
         if i == 0:  # top left
             img4 = np.full((s * 2, s * 2, img.shape[2]), 114, dtype=np.uint8)  # base image with 4 tiles
+            if meta is not None:
+                meta.canvas(img4.shape)
             x1a, y1a, x2a, y2a = max(xc - w, 0), max(yc - h, 0), xc, yc  # xmin, ymin, xmax, ymax (large image)
             x1b, y1b, x2b, y2b = w - (x2a - x1a), h - (y2a - y1a), w, h  # xmin, ymin, xmax, ymax (small image)
         elif i == 1:  # top right
@@ -1061,6 +1099,8 @@ def load_mosaic(self, index):
             x1b, y1b, x2b, y2b = 0, 0, min(w, x2a - x1a), min(y2a - y1a, h)
 
         img4[y1a:y2a, x1a:x2a] = img[y1b:y2b, x1b:x2b]  # img4[ymin:ymax, xmin:xmax]
+        if meta is not None:
+            meta.mark(self.sensor.ids, index, x1a, y1a, x2a, y2a, h / h0)
         padw = x1a - x1b
         padh = y1a - y1b
 
@@ -1089,14 +1129,14 @@ def load_mosaic(self, index):
                                        shear=self.hyp['shear'],
                                        perspective=self.hyp['perspective'],
                                        border=self.mosaic_border,  # border to remove
-                                       scale_range=scale_range(self.hyp), stats=self.stats_row())
+                                       scale_range=scale_range(self.hyp), stats=self.stats_row(), meta=meta)
 
     return img4, labels4
 
 
-def load_mosaic9(self, index):
+def load_mosaic9(self, index, meta=None):
     if self.resize != 'fit':  # the 9-tile layout assumes images no larger than img_size
-        return load_mosaic_native(self, index)
+        return load_mosaic_native(self, index, meta)
     # loads images in a 9-mosaic
 
     labels9, segments9 = [], []
@@ -1104,11 +1144,13 @@ def load_mosaic9(self, index):
     indices = [index] + _partners(self, 8)  # 8 additional image indices
     for i, index in enumerate(indices):
         # Load image
-        img, _, (h, w) = load_image(self, index)
+        img, (h0_, _), (h, w) = load_image(self, index)
 
         # place img in img9
         if i == 0:  # center
             img9 = np.full((s * 3, s * 3, img.shape[2]), 114, dtype=np.uint8)  # base image with 4 tiles
+            if meta is not None:
+                meta.canvas(img9.shape)
             h0, w0 = h, w
             c = s, s, s + w, s + h  # xmin, ymin, xmax, ymax (base) coordinates
         elif i == 1:  # top
@@ -1141,11 +1183,15 @@ def load_mosaic9(self, index):
 
         # Image
         img9[y1:y2, x1:x2] = img[y1 - pady:, x1 - padx:]  # img9[ymin:ymax, xmin:xmax]
+        if meta is not None:  # the area actually written (numpy clips the slices to the canvas)
+            meta.mark(self.sensor.ids, index, x1, y1, min(x2, 3 * s), min(y2, 3 * s), h / h0_)
         hp, wp = h, w  # height, width previous
 
     # Offset
     yc, xc = [int(random.uniform(0, s)) for _ in self.mosaic_border]  # mosaic center x, y
     img9 = img9[yc:yc + 2 * s, xc:xc + 2 * s]
+    if meta is not None:
+        meta.mask = meta.mask[yc:yc + 2 * s, xc:xc + 2 * s]
 
     # Concat/clip labels
     labels9 = np.concatenate(labels9, 0)
@@ -1168,7 +1214,7 @@ def load_mosaic9(self, index):
                                        shear=self.hyp['shear'],
                                        perspective=self.hyp['perspective'],
                                        border=self.mosaic_border,  # border to remove
-                                       scale_range=scale_range(self.hyp), stats=self.stats_row())
+                                       scale_range=scale_range(self.hyp), stats=self.stats_row(), meta=meta)
 
     return img9, labels9
 
@@ -1244,7 +1290,7 @@ def _place(self, boxes, size, region, view, anchor_high):
     return o
 
 
-def _paste(self, canvas, index, region, view, anchor_high):
+def _paste(self, canvas, index, region, view, anchor_high, meta=None):
     # Load image `index` at its native / fixed scale and paste it into `region` of `canvas` (see _place()).
     # Returns its labels (pixel xyxy) and segments in canvas coordinates, clipped to the pasted area; objects with
     # less than 10% of their area left are dropped (the same rule random_perspective() applies)
@@ -1256,6 +1302,8 @@ def _paste(self, canvas, index, region, view, anchor_high):
     x2, y2 = min(region[2], ox + w), min(region[3], oy + h)
     if x2 > x1 and y2 > y1:
         canvas[y1:y2, x1:x2] = img[y1 - oy:y2 - oy, x1 - ox:x2 - ox]
+        if meta is not None:
+            meta.mark(self.sensor.ids, index, x1, y1, x2, y2, h / h0)
     if labels.size:
         b = boxes + [ox, oy, ox, oy]
         area0 = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
@@ -1272,7 +1320,7 @@ def _paste(self, canvas, index, region, view, anchor_high):
     return labels, segments, (h0, w0), (h, w), (ox, oy)
 
 
-def load_mosaic_native(self, index):
+def load_mosaic_native(self, index, meta=None):
     """Mosaic for resize != 'fit' (objects keep their native / fixed-scale pixel size). load_mosaic() anchors each
     image's corner at the mosaic centre, which with images larger than the tiles only ever shows the region around one
     corner of each image (objects near the image centre are almost never seen). Here each image gets a random offset
@@ -1283,6 +1331,8 @@ def load_mosaic_native(self, index):
     the image instead, laid out from the random mosaic centre (see _mosaic_cuts()), up to mosaic_max_cells per axis."""
     s = self.img_size
     img4 = np.full((s * 2, s * 2, 3), 114, dtype=np.uint8)  # base image
+    if meta is not None:
+        meta.canvas(img4.shape)
     view = (s // 2, s // 2, s * 3 // 2, s * 3 // 2)  # canvas area the output is cut from (before translate / scale)
     yc, xc = [int(random.uniform(-x, 2 * s + x)) for x in self.mosaic_border]  # mosaic center x, y
     w, h = (self.shapes[index] * self.scale).astype(int)  # size of the sampled image as loaded
@@ -1299,7 +1349,7 @@ def load_mosaic_native(self, index):
     indices.insert(random.choice(central), index)
     labels4, segments4 = [], []
     for tile, anchor, index in zip(tiles, anchors, indices):
-        labels, segments, *_ = _paste(self, img4, index, tile, view, anchor)
+        labels, segments, *_ = _paste(self, img4, index, tile, view, anchor, meta)
         labels4.append(labels)
         segments4.extend(segments)
 
@@ -1312,16 +1362,18 @@ def load_mosaic_native(self, index):
                                        shear=self.hyp['shear'],
                                        perspective=self.hyp['perspective'],
                                        border=self.mosaic_border,  # border to remove
-                                       scale_range=scale_range(self.hyp), stats=self.stats_row())
+                                       scale_range=scale_range(self.hyp), stats=self.stats_row(), meta=meta)
     return img4, labels4
 
 
-def load_crop(self, index):
+def load_crop(self, index, meta=None):
     # Native / fixed scale training without mosaic: an img_size x img_size crop of the image (grey-padded where the
     # image is smaller), placed around a random object with probability fg_crop_prob, else at random
     s = self.img_size
     img = np.full((s, s, 3), 114, dtype=np.uint8)
-    labels, _, hw0, hw, pad = _paste(self, img, index, (0, 0, s, s), (0, 0, s, s), (None, None))
+    if meta is not None:
+        meta.canvas(img.shape)
+    labels, _, hw0, hw, pad = _paste(self, img, index, (0, 0, s, s), (0, 0, s, s), (None, None), meta)
     return img, labels, hw0, hw, pad
 
 
@@ -1500,8 +1552,10 @@ def letterbox(img, new_shape=(640, 640), color=(114, 114, 114), auto=True, scale
 
 
 def random_perspective(img, targets=(), segments=(), degrees=10, translate=.1, scale=.1, shear=10, perspective=0.0,
-                       border=(0, 0), scale_range=None, stats=None):
+                       border=(0, 0), scale_range=None, stats=None, meta=None):
     # scale_range: (min, max) zoom sampled log-uniformly instead of the stock uniform(1 - scale, 1.1 + scale)
+    # meta: utils.sensor_profile.Meta; its region mask is warped like the image (nearest, outside = padding) and the
+    # zoom s is recorded
     # stats: dataset stats row (see LoadImagesAndLabels.stats); counts labels dropped for being shrunk below 2 px
     # torchvision.transforms.RandomAffine(degrees=(-10, 10), translate=(.1, .1), scale=(.9, 1.1), shear=(-10, 10))
     # targets = [cls, xyxy]
@@ -1547,6 +1601,15 @@ def random_perspective(img, targets=(), segments=(), degrees=10, translate=.1, s
             img = cv2.warpPerspective(img, M, dsize=(width, height), borderValue=(114, 114, 114))
         else:  # affine
             img = cv2.warpAffine(img, M[:2], dsize=(width, height), borderValue=(114, 114, 114))
+        if meta is not None and meta.mask is not None:
+            if perspective:
+                meta.mask = cv2.warpPerspective(meta.mask, M, dsize=(width, height), flags=cv2.INTER_NEAREST,
+                                                borderValue=PAD_ID)
+            else:
+                meta.mask = cv2.warpAffine(meta.mask, M[:2], dsize=(width, height), flags=cv2.INTER_NEAREST,
+                                           borderValue=PAD_ID)
+    if meta is not None:
+        meta.s = s
 
     # Visualize
     # import matplotlib.pyplot as plt
