@@ -172,6 +172,19 @@ class SensorAug:
         names = ', '.join(f'{e.name} (w {e.weight:g})' for e in spec.entries)
         logger.info(f'{prefix}sensor_profile {names}: prob {spec.prob:g}, steps {list(spec.steps)}, jitter '
                     f'{list(spec.jitter)}; {covered:.1%} of the items have a calibration')
+        for e in spec.entries:  # how much noise a clean source can get, next to the sensor's own reading
+            t = np.array([v for v in (e.profile.get('noise_var') or []) if v is not None], np.float64)
+            g = e.profile.get('noise_gain')
+            if len(t) and g and len(g) == len(e.profile['noise_var']) and 'noise' in spec.steps:
+                tg = np.array([v if v is not None else 0.0 for v in e.profile['noise_var']], np.float64)
+                add = float(np.sqrt(max(0.0, (tg * np.array(g, np.float64)).max()) * spec.jitter[1]))
+                own = float(np.sqrt(np.median(t)))
+                msg = (f'{prefix}sensor_profile {e.name}: up to noise sigma {add:.2f} added to a clean source '
+                       f'(before JPEG; the sensor reads {own:.2f} after its codec, noise_gain up to {max(g):.1f})')
+                if add > 3 * max(own, 0.3):
+                    logger.warning(msg + ': a large correction, check samples with tools/inspect_sample.py')
+                else:
+                    logger.info(msg)
         no_gain = [e.name for e in spec.entries if not e.profile.get('noise_gain')]
         if no_gain:
             logger.warning(f'{prefix}sensor_profile {", ".join(no_gain)}: no noise_gain in the profile (made before '

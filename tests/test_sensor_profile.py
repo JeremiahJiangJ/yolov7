@@ -96,6 +96,12 @@ def profile_files(tmp_path):
     return str(p), calib
 
 
+def tmp_path_factory_profile(folder, profile):
+    p = folder / 'big_gain.json'
+    p.write_text(json.dumps(profile))
+    return str(p)
+
+
 def write_params(path, **kw):
     path.write_text(json.dumps(params(**kw)))
 
@@ -261,6 +267,11 @@ def test_curated_per_dataset_calibration(curated, hyp, profile_files, caplog):
     assert parse_source({**s, 'modality': ' RGB'})[0].modality == 'rgb'
     with pytest.raises(AssertionError, match='folder'):
         parse_sensor({**s, 'profile_source_params': str(calib / 'dsA.rgb.json')}, 'open', modality='rgb')
+    big = tmp_path_factory_profile(calib.parent, dict(PROFILE, noise_gain=[40.0] * 12))  # sigma ~28 vs the sensor's 4
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        parse_sensor({**s, 'sensor_profile': big}, 'open', modality='rgb').bind(['dsA'])
+    assert 'up to noise sigma' in caplog.text and 'a large correction' in caplog.text
 
 
 def test_mixed_loader_end_to_end(sources, curated, hyp, profile_files):
