@@ -145,10 +145,11 @@ def parse_source(s, name='curated', with_test=False):
     for k in ('path', 'label_folder', 'cache_path', 'val_cache_path'):
         assert k not in s, f'curated source "{name}": {k} does not apply (use root:)'
     assert s.get('root'), f'curated source "{name}" needs root: (the curated_dataset folder)'
-    assert s.get('modality') in ('rgb', 'ir'), f'curated source "{name}" needs modality: rgb or ir'
+    modality = str(s.get('modality') or '').strip().lower()  # RGB, ' rgb' and rgb are the same
+    assert modality in ('rgb', 'ir'), f'curated source "{name}" needs modality: rgb or ir, got {s.get("modality")!r}'
     assert ('variant' in s) != ('query' in s), f'curated source "{name}" needs variant: (or query:), not both'
     query = s['query'] if 'query' in s else _query_for(s['variant'], s.get('budget'), s.get('curation_repo'))
-    common = dict(root=s['root'], modality=s['modality'], datasets=s.get('datasets'),
+    common = dict(root=s['root'], modality=modality, datasets=s.get('datasets'),
                   exclude_datasets=s.get('exclude_datasets'), domains=s.get('domains'),
                   vehicle_class=s.get('vehicle_class', 0), min_in_window=s.get('min_in_window', 0.5),
                   valid_region=s.get('valid_region', True))

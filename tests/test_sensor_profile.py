@@ -136,6 +136,11 @@ def test_config_validation(profile_files, tmp_path):
             parse_sensor(kw, 'x')
     with pytest.raises(AssertionError, match='rgb profile, the source is ir'):
         parse_sensor(s, 'x', modality='ir')
+    assert parse_sensor(s, 'x', modality=' RGB ') is not None  # case and spaces do not matter
+    eo = tmp_path / 'eo.json'
+    eo.write_text(json.dumps(dict(PROFILE, modality='EO')))
+    with pytest.raises(AssertionError, match='eo profile, the source is rgb'):
+        parse_sensor({**s, 'sensor_profile': str(eo)}, 'x', modality='rgb')
 
 
 def test_mixed_config(sources, profile_files):
@@ -253,6 +258,7 @@ def test_curated_per_dataset_calibration(curated, hyp, profile_files, caplog):
     assert 'no calibration for 1 dataset(s)' in caplog.text and 'dsB' in caplog.text
     want = [0 if f.startswith('dsA/') else PAD_ID for f in d.img_files]
     assert d.sensor.ids.tolist() == want
+    assert parse_source({**s, 'modality': ' RGB'})[0].modality == 'rgb'
     with pytest.raises(AssertionError, match='folder'):
         parse_sensor({**s, 'profile_source_params': str(calib / 'dsA.rgb.json')}, 'open', modality='rgb')
 

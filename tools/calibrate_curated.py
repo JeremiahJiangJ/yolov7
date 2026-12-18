@@ -80,7 +80,7 @@ def main(argv=None):
         if prof is None and src.sensor is not None:
             prof = src.sensor.entries[0].profile  # report only: the calibration itself does not depend on it
         modality = src.curated.modality if src.curated is not None else None
-        pm = (prof or {}).get('modality')
+        pm = str((prof or {}).get('modality') or '').strip().lower() or None
         if modality and pm and pm != modality:
             sys.exit(f'error: source "{src.name}" is {modality}, the profile is {pm}')
         groups = items_of(src)

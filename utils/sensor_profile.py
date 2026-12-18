@@ -106,7 +106,8 @@ def parse_sensor(s, name, defaults=None, modality=None):
         assert prof.get('noise_var') is not None or any(prof.get(k) for k in ('edge_width', 'edge_width_x',
                                                                                'edge_width_y', 'jpeg')), \
             f'{what}: {it["profile"]} has none of noise_var, edge_width(_x/_y), jpeg: not a sensor training profile'
-        pm = prof.get('modality')
+        pm = str(prof.get('modality') or '').strip().lower() or None  # case and spaces do not matter
+        modality = str(modality).strip().lower() if modality else modality
         if modality and pm:
             assert pm == modality, (f'{what}: {it["profile"]} is a {pm} profile, the source is {modality} '
                                     f'(a profile only applies to frames of its own modality)')
