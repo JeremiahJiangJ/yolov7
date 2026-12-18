@@ -31,6 +31,8 @@ train_sources:
     modality: rgb                                 # rgb for EO models, ir for IR models
     # exclude_datasets: []                        # default: every dataset in the variant
     vehicle_class: 0
+    # tile_cache: /raid/curated_tiles             # optional, faster loading: large images pre-tiled once with
+    #                                             #   python tools/pretile_curated.py --data <this yaml> --out /raid/curated_tiles
     target: true                                  # its val picks best.pt in pretraining
     weight: 100
     simulated: true

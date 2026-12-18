@@ -5,6 +5,7 @@
 import copy
 import types
 
+import cv2
 import numpy as np
 import pytest
 
@@ -148,3 +149,44 @@ def test_curated_target_and_helpers(curated):
     assert len(files) == 11 and files.shapes.shape == (11, 2)
     frames = train_class_frames(copy.deepcopy({k: v for k, v in data.items() if k not in ('train', 'val')}))
     assert frames.tolist() == [10]  # frames containing class 0 (the person-only sample has none)
+
+
+# ------------------------------------------------------------------ tools/pretile_curated.py and tile_cache:
+def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
+    import yaml
+    from tools.pretile_curated import main
+    from utils.curated import CuratedImagesAndLabels, read_window, tile_path
+    data = mixed(sources, curated)
+    y = tmp_path / 'data.yaml'
+    y.write_text(yaml.safe_dump(data))
+    out = tmp_path / 'tiles'
+    main(['--data', str(y), '--out', str(out), '--dry-run'])
+    assert '3 tiles to write' in capsys.readouterr().out and not out.exists()  # dsB's 3 tiles; whole images left alone
+    main(['--data', str(y), '--out', str(out), '--workers', '1'])
+    assert '3 tiles written, 0 existing skipped, 0 images failed' in capsys.readouterr().out
+    main(['--data', str(y), '--out', str(out), '--workers', '1'])
+    assert '0 tiles written, 3 existing skipped' in capsys.readouterr().out  # resumable
+
+    train, _ = parse_source({**data['train_sources'][1], 'tile_cache': str(out)}, 'open')
+    d = CuratedImagesAndLabels(train, 640, 4, augment=False, resize='native')
+    sel = d.selection
+    tiled = {i for i in sel.ids if i.startswith('dsB/')}
+    assert set(d._tile) == tiled and len(tiled) == 3
+    for i, f, w in zip(sel.ids, sel.files, sel.windows):  # the same pixels as the original image's window
+        k = d.img_files.index(i)
+        assert np.array_equal(d.read_image(k), read_window(f, w)), i
+    # really read from the tile (a marked tile comes back marked), and the labels are untouched
+    i0 = sorted(tiled)[0]
+    t = tile_path(out, i0, sel.windows[sel.ids.index(i0)])
+    marked = cv2.imread(str(t))
+    marked[:8, :8] = (0, 0, 255)
+    cv2.imwrite(str(t), marked, [cv2.IMWRITE_WEBP_QUALITY, 101])
+    k = d.img_files.index(i0)
+    assert (d.read_image(k)[:8, :8] == (0, 0, 255)).all()
+    assert all(np.array_equal(a, b) for a, b in zip(d.labels, CuratedImagesAndLabels(
+        train.__class__(**{**vars(train), 'tile_cache': None}), 640, 4, augment=False, resize='native').labels))
+    # a different window (another valid_region setting) is a miss, never a wrong tile
+    assert not tile_path(out, i0, [1, 0, 1024, 1024]).exists()
+    with pytest.raises(AssertionError, match='tile_cache'):
+        CuratedImagesAndLabels(parse_source({**data['train_sources'][1], 'tile_cache': str(tmp_path / 'no')},
+                                            'open')[0], 640, 4, augment=False, resize='native')

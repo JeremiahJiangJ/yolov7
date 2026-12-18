@@ -110,6 +110,9 @@ train_sources:
   #   modality: rgb                                              # rgb (EO models) or ir (IR models)
   #   # exclude_datasets: [name, ...]                            # or datasets: [...], domains: [uav, aerial, ...]
   #   vehicle_class: 0
+  #   # tile_cache: /raid/curated_tiles                          # optional: large images pre-tiled (faster loading):
+  #   #                                                          #   python tools/pretile_curated.py --data <this yaml>
+  #   #                                                          #     --out /raid/curated_tiles
   #   resize: native
   #   weight: 10
   #   simulated: true                                            # a fixed share in propose_weights

@@ -67,7 +67,7 @@ BUDGETED = {'bal': 'cur_bal_rank', 'rand': 'cur_rand_rank', 'rand_dedup': 'cur_r
 EVAL_VARIANTS = {'raw': 'tile_id >= 0', 'dedup': 'cur_dedup', 'dedup_noleak': 'cur_dedup and not cur_eval_leak'}
 
 SOURCE_KEYS = {'type', 'root', 'variant', 'budget', 'query', 'modality', 'datasets', 'exclude_datasets', 'domains',
-               'vehicle_class', 'curation_repo', 'fingerprint', 'min_in_window', 'valid_region'}
+               'vehicle_class', 'curation_repo', 'fingerprint', 'min_in_window', 'valid_region', 'tile_cache'}
 VAL_KEYS = {'split', 'eval_variant', 'query', 'max_samples', 'seed', 'fingerprint'}
 SAMPLE_COLS = ['dataset', 'modality', 'split', 'relative_image_path', 'tile_id', 'x0', 'y0', 'x1', 'y1']
 ANN_COLS = ['relative_image_path', 'combined_classname', 'super_class', 'xmin', 'ymin', 'xmax', 'ymax']
@@ -92,7 +92,7 @@ class CuratedSpec:
 
     def __init__(self, root, split, query, modality, datasets=None, exclude_datasets=None, domains=None,
                  vehicle_class=0, max_samples=None, seed=0, fingerprint=None, min_in_window=0.5, valid_region=True,
-                 label=''):
+                 label='', tile_cache=None):
         self.root = str(root)
         self.split = split
         self.query = query
@@ -106,6 +106,7 @@ class CuratedSpec:
         self.min_in_window = float(min_in_window)
         self.valid_region = bool(valid_region)
         self.label = label  # e.g. 'bal50 train', for messages
+        self.tile_cache = None if not tile_cache else str(tile_cache)  # tools/pretile_curated.py output (read only)
 
     def key(self):  # what the selection depends on (not the fingerprint, which only checks it)
         return (self.root, self.split, self.query, self.modality, tuple(self.datasets or ()),
@@ -152,7 +153,7 @@ def parse_source(s, name='curated', with_test=False):
     common = dict(root=s['root'], modality=modality, datasets=s.get('datasets'),
                   exclude_datasets=s.get('exclude_datasets'), domains=s.get('domains'),
                   vehicle_class=s.get('vehicle_class', 0), min_in_window=s.get('min_in_window', 0.5),
-                  valid_region=s.get('valid_region', True))
+                  valid_region=s.get('valid_region', True), tile_cache=s.get('tile_cache'))
     train = CuratedSpec(split='train', query=query, fingerprint=s.get('fingerprint'),
                         label=f"{s.get('variant', 'query')} train", **common)
     val = _eval_spec(s.get('val'), common, name, 'val')
@@ -422,20 +423,43 @@ class CuratedFiles(list):
 def read_window(file, window):
     """BGR crop (x0, y0, x1, y1) of an image file, in the curation repo's convention: the stored pixel grid (no EXIF
     rotation), gray / 16 bit / RGBA converted to 3-channel 8 bit."""
-    x0, y0, x1, y1 = (int(v) for v in window)
     Image.MAX_IMAGE_PIXELS = None  # large satellite / aerial images are tiled here, not decompression bombs
     with Image.open(file) as im:
-        if im.mode not in ('RGB', 'L'):
-            if im.mode.startswith('I;16') or im.mode == 'I':
-                a = np.asarray(im, dtype=np.float32)[y0:y1, x0:x1]
-                lo, hi = np.percentile(a, (0.5, 99.5)) if a.size else (0, 1)
-                a = ((a - lo) / max(hi - lo, 1e-6) * 255).clip(0, 255).astype(np.uint8)
-                return cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
-            im = im.convert('RGB')
-        crop = np.asarray(im.crop((x0, y0, x1, y1)))
+        return window_of(prepare_image(im), window)
+
+
+def prepare_image(im):
+    """An opened PIL image in a mode window_of() crops directly (RGB, L or 16 / 32 bit integer): converted once."""
+    if im.mode in ('RGB', 'L') or im.mode.startswith('I;16') or im.mode == 'I':
+        return im
+    return im.convert('RGB')
+
+
+def window_of(im, window):
+    """read_window()'s crop of an image from prepare_image() (decoded once for all its windows)."""
+    x0, y0, x1, y1 = (int(v) for v in window)
+    if im.mode.startswith('I;16') or im.mode == 'I':  # 16 bit: stretched per window (0.5 / 99.5 percentiles)
+        a = np.asarray(im, dtype=np.float32)[y0:y1, x0:x1]
+        lo, hi = np.percentile(a, (0.5, 99.5)) if a.size else (0, 1)
+        a = ((a - lo) / max(hi - lo, 1e-6) * 255).clip(0, 255).astype(np.uint8)
+        return cv2.cvtColor(a, cv2.COLOR_GRAY2BGR)
+    crop = np.asarray(im.crop((x0, y0, x1, y1)))
     if crop.ndim == 2:
         return cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
     return np.ascontiguousarray(crop[:, :, ::-1])
+
+
+TILE_EXT = '.webp'  # lossless WebP: same pixels as read_window(), ~5x faster to read than a 4K JPEG, ~0.8 MB / MP
+TILE_MANIFEST = '_pretile.json'
+
+
+def tile_path(cache, item_id, window):
+    """Where tools/pretile_curated.py stores an item's window: <cache>/<dataset>/<relative path>.<x0>_<y0>_<x1>_<y1>.webp
+    (the window in the name: a changed window, e.g. another valid_region setting, is a miss, never a wrong tile)."""
+    dataset, rest = item_id.split('/', 1)
+    rel = rest.rsplit('#', 1)[0]
+    x0, y0, x1, y1 = (int(v) for v in window)
+    return Path(cache) / dataset / f'{rel}.{x0}_{y0}_{x1}_{y1}{TILE_EXT}'
 
 
 
@@ -460,12 +484,35 @@ class CuratedImagesAndLabels(LoadImagesAndLabels):
         self.cache_file = f'(curated, no label cache) {sel.spec.root}'
         self._window = {i: (f, w) for i, f, w in zip(sel.ids, sel.files, sel.windows)}  # survives rect sorting
         logger.info(f'{prefix}curated: {sel.summary()}')
+        self._tile = {}  # item id: pre-tiled file (tools/pretile_curated.py), read instead of the original image
+        if path.tile_cache:
+            cache = Path(path.tile_cache)
+            assert cache.is_dir(), f'{prefix}curated tile_cache: {cache} is not a folder (tools/pretile_curated.py --out)'
+            man = cache / TILE_MANIFEST
+            roots = json.loads(man.read_text()).get('roots', []) if man.is_file() else []
+            if roots and str(Path(sel.spec.root).resolve()) not in roots:
+                logger.warning(f'{prefix}curated tile_cache {cache} was made from {roots}, not {sel.spec.root}: '
+                               f'tiles are matched by dataset, path and window, so check it is the same data')
+            for i, w in zip(sel.ids, sel.windows):
+                t = tile_path(cache, i, w)
+                if t.is_file():
+                    self._tile[i] = str(t)
+            logger.info(f'{prefix}curated tile_cache: {len(self._tile)} of {len(sel.ids)} items pre-tiled in {cache} '
+                        f'(the rest are read from the original images)')
 
     def sensor_keys(self):  # sensor-profile calibrations are per dataset (and modality): <dataset>.<modality>.json
         return [i.split('/', 1)[0] for i in self.img_files]
 
     def read_image(self, index):
-        file, window = self._window[self.img_files[index]]
+        item = self.img_files[index]
+        tile = self._tile.get(item)
+        if tile is not None:
+            img = cv2.imread(tile, cv2.IMREAD_COLOR)
+            if img is not None:
+                return img
+            logger.warning(f'curated tile_cache: {tile} could not be read, using the original image')
+            self._tile.pop(item, None)
+        file, window = self._window[item]
         try:
             return read_window(file, window)
         except OSError as e:
