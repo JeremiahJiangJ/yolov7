@@ -174,8 +174,9 @@ class SensorAug:
         no_gain = [e.name for e in spec.entries if not e.profile.get('noise_gain')]
         if no_gain:
             logger.warning(f'{prefix}sensor_profile {", ".join(no_gain)}: no noise_gain in the profile (made before '
-                           f'format sensor_aug/2): the calibration\'s (format 1) or 1 is used; download the profile '
-                           f'again for its own')
+                           f'format sensor_aug/2), so a format-1 calibration\'s gain or 1 is used and the added noise '
+                           f'comes out weaker than the sensor\'s after JPEG. Download this sensor\'s profile again from '
+                           f'the annotation software ("Download for training" adds noise_gain)')
         if old_fits:
             logger.info(f'{prefix}sensor_profile: format-1 calibrations in {", ".join(sorted(old_fits))} (no tone '
                         f'statistics; re-run tools/calibrate_curated.py for the tone step)')
