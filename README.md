@@ -931,7 +931,7 @@ train_sources:
   same frames downscaled x3 as the source) and in a known-answer test on CODrone frames (a known blur + JPEG as the
   sensor, other frames as the source). At strong blur (σ 1.2) the added blur came within 0.03–0.08 of the true value
   at every scale; the previous edge-width method was about 0.25 short. At weak blur (σ 0.6) it
-  under-blurs at upscales (s ≥ 1.25) by up to about 0.2.
+  came out up to about 0.1 short (within the known scene-content error).
 - At start-up, datasets where the detail curve and the edge widths disagree beyond what scene content explains are
   logged (the detail curve is used).
 - `utils/sensor_profile.py`:
