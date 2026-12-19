@@ -44,21 +44,21 @@ def image_size(file):
 
 
 def tile_image(job):
-    """Decode one image once and write its windows' tiles. Returns (written, already there, error or None)."""
+    """Decode one image once and write its windows' tiles. Returns (written, already there, error or None, windows)."""
     file, tiles, min_ratio = job
     import cv2
     from PIL import Image
     todo = [(w, Path(t)) for w, t in tiles if not Path(t).is_file()]
     existing = len(tiles) - len(todo)
     if not todo:
-        return 0, existing, None
+        return 0, existing, None, len(tiles)
     Image.MAX_IMAGE_PIXELS = None
     try:
         with Image.open(file) as im:
             W, H = im.size
             todo = [(w, t) for w, t in todo if W * H >= min_ratio * (w[2] - w[0]) * (w[3] - w[1])]
             if not todo:  # whole-image samples: nothing to pre-tile
-                return 0, existing, None
+                return 0, existing, None, len(tiles)
             im = prepare_image(im)
             im.load()
             for w, t in todo:
@@ -69,8 +69,8 @@ def tile_image(job):
                     raise OSError(f'could not write {tmp}')
                 os.replace(tmp, t)  # complete files only
     except Exception as e:  # noqa: BLE001 (reported, the run goes on)
-        return 0, 0, f'{file}: {e}'
-    return len(todo), existing, None
+        return 0, 0, f'{file}: {e}', len(tiles)
+    return len(todo), existing, None, len(tiles)
 
 
 def main(argv=None):
@@ -86,6 +86,11 @@ def main(argv=None):
     ap.add_argument('--workers', type=int, default=os.cpu_count() or 1, help='processes (default: one per core)')
     ap.add_argument('--dry-run', action='store_true', help='count tiles and estimate the disk space, write nothing')
     opt = ap.parse_args(argv)
+    try:  # progress shows up at once in docker / sbatch logs too (stdout is block-buffered when not a terminal)
+        sys.stdout.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
+    print('reading the curated selections (parquet index and annotations; can take minutes)...')
 
     with open(opt.data) as f:
         data = yaml.safe_load(f)
@@ -143,24 +148,30 @@ def main(argv=None):
                                'name': '<dataset>/<relative path>.<x0>_<y0>_<x1>_<y1>.webp'}, indent=1))
     work = [(f, sorted((w, t) for t, w in tiles.items()), opt.min_ratio) for f, tiles in jobs.items()]
     work.sort(key=lambda j: -len(j[1]))  # many-tile images first: better load balance
-    t0, last = time.time(), 0.0
-    written = skipped = 0
+    t0, last = time.time(), time.time()
+    written = skipped = done_win = 0
     errors = []
+    print(f'pre-tiling {len(work)} images ({n_win} windows) with {opt.workers} worker(s) -> {out}; progress every 30 s')
     if opt.workers > 1:
         import multiprocessing as mp
         pool = mp.get_context('spawn').Pool(opt.workers)
-        it = pool.imap_unordered(tile_image, work, chunksize=4)
+        it = pool.imap_unordered(tile_image, work, chunksize=1)
     else:
         pool, it = None, map(tile_image, work)
     try:
-        for k, (w_, s_, err) in enumerate(it, 1):
+        for k, (w_, s_, err, nw) in enumerate(it, 1):
             written += w_
             skipped += s_
+            done_win += nw
             if err:
                 errors.append(err)
-            if time.time() - last > 30:
+            if time.time() - last > 30 or k == len(work):
                 last = time.time()
-                print(f'  {k} of {len(work)} images, {written} tiles written ({time.time() - t0:.0f} s)', flush=True)
+                el = last - t0
+                eta = el / done_win * (n_win - done_win) if done_win else 0
+                print(f'  {k} of {len(work)} images, {written} tiles written, {skipped} already there, '
+                      f'{len(errors)} failed; {written / max(el, 1e-9):.1f} tiles/s; {el / 60:.0f} min, '
+                      f'about {eta / 60:.0f} min left')
     finally:
         if pool is not None:
             pool.close()
