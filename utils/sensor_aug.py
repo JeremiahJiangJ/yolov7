@@ -395,6 +395,19 @@ def _source_at(params: dict, s: float) -> tuple[float, float, np.ndarray]:
     return float(sx), float(sy), nv
 
 
+def fill_levels(values: list) -> np.ndarray:
+    """GAP FILL CHANGE (2026-12-19): the sensor's noise at every brightness level, levels it had no flat areas at
+    filled from their measured neighbours (linear between them, the nearest value beyond the ends); all zeros when none
+    was measured.
+    Why: gaps took the median of all levels, so on sensor A level 223 got 0.34 between neighbours of 0.03 and 0.001.
+    Revert: back to np.where(np.isnan(t), np.nanmedian(t), t) in _degrade and the raw curve in noise_gain_for_profile."""
+    t = np.array([v if v is not None else np.nan for v in values], float)
+    ok = np.isfinite(t)
+    if not ok.any():
+        return np.zeros(len(t))
+    return np.interp(np.arange(len(t)), np.nonzero(ok)[0], t[ok])
+
+
 def _sensor_sigma(profile: dict) -> tuple[float, float]:
     ex, ey = profile.get("edge_width_x"), profile.get("edge_width_y")
     e = profile.get("edge_width")
@@ -457,10 +470,7 @@ def _degrade(img: np.ndarray, profile: dict, params: dict, s: float, rng: np.ran
         h, w = x.shape[:2]
         out = x.astype(np.float32)
         if "noise" in steps:
-            target = np.array([v if v is not None else np.nan for v in profile["noise_var"]], float)
-            if np.isnan(target).all():
-                target = np.zeros(len(MID))
-            target = np.where(np.isnan(target), np.nanmedian(target), target)
+            target = fill_levels(profile["noise_var"])
             # SENSOR-INDEPENDENT FITS CHANGE: the noise correction belongs to the sensor (its JPEG and noise texture), so
             # it comes with the profile; a source file's own (format 1, fitted for one sensor) only when the profile has none
             gain = np.array(profile.get("noise_gain") or params.get("noise_gain") or [1.0] * len(MID), float)
@@ -623,7 +633,7 @@ def noise_gain_for_profile(profile: dict, seed: int = 0) -> list[float] | None:
     detail-matched q), else its JPEG deciles' median."""
     if not profile.get("noise_var"):
         return None
-    target = np.array([v if v is not None else np.nan for v in profile["noise_var"]], float)
+    target = fill_levels(profile["noise_var"])   # GAP FILL CHANGE: the levels apply adds noise at, gaps included
     d = (profile.get("jpeg") or {}).get("deciles")
     q = profile.get("noise_gain_q") or (int(round(d[len(d) // 2])) if d else None)
     q = int(round(q)) if q else None

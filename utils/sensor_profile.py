@@ -178,7 +178,7 @@ class SensorAug:
             t = np.array([v for v in (e.profile.get('noise_var') or []) if v is not None], np.float64)
             g = e.profile.get('noise_gain')
             if len(t) and g and len(g) == len(e.profile['noise_var']) and 'noise' in spec.steps:
-                tg = np.array([v if v is not None else 0.0 for v in e.profile['noise_var']], np.float64)
+                tg = np.array(sensor_aug.fill_levels(e.profile['noise_var']), np.float64)  # gaps as apply() fills them
                 add = float(np.sqrt(max(0.0, (tg * np.array(g, np.float64)).max()) * spec.jitter[1]))
                 own = float(np.sqrt(np.median(t)))
                 msg = (f'{prefix}sensor_profile {e.name}: up to noise sigma {add:.2f} added to a clean source '
