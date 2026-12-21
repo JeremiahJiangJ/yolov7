@@ -2,6 +2,7 @@ import argparse
 import logging
 import math
 import os
+import sys
 import random
 import time
 from copy import deepcopy
@@ -708,6 +709,11 @@ if __name__ == '__main__':
     if opt.resume and not wandb_run:  # resume an interrupted run
         ckpt = opt.resume if isinstance(opt.resume, str) else get_latest_run()  # specified or most recent path
         assert os.path.isfile(ckpt), 'ERROR: --resume checkpoint does not exist'
+        done = torch_load(ckpt, map_location='cpu')
+        if done.get('epoch', 0) == -1 or done.get('optimizer') is None:  # stripped at the end of a finished run
+            logger.info(f'{ckpt}: this run already finished (all epochs trained and saved), nothing to resume')
+            sys.exit(0)  # a clean exit: a backup job queued in case of a walltime limit is not an error
+        del done
         apriori = opt.global_rank, opt.local_rank
         with open(Path(ckpt).parent.parent / 'opt.yaml') as f:
             # replace, keeping defaults for options newer than the checkpoint's opt.yaml

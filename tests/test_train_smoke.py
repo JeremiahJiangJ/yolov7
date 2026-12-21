@@ -132,3 +132,7 @@ def test_weights_saved_before_validation_survive_a_crash(data):
                        capture_output=True, text=True, cwd=ROOT, timeout=1200)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     assert 'every epoch is already trained' in r.stdout + r.stderr
+    # a backup job resuming the finished run (in case of a walltime limit) exits cleanly
+    r = subprocess.run([sys.executable, 'train.py', '--resume', str(run / 'weights' / 'last.pt')],
+                       capture_output=True, text=True, cwd=ROOT, timeout=600)
+    assert r.returncode == 0 and 'this run already finished' in r.stdout + r.stderr, r.stdout[-2000:] + r.stderr[-2000:]
