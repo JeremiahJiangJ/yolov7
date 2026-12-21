@@ -110,3 +110,25 @@ def test_curated_pretrain_then_transfer_head_finetune(data, curated):
     cmd_weights = ['--weights', str(run / 'weights' / 'last.pt')]
     _, log = train(root, f, 'ft', *cmd_weights, '--transfer-head', '--class-map', 'vehicle=o', epochs=1)
     assert 'classes copied: vehicle -> o' in log
+
+
+def test_weights_saved_before_validation_survive_a_crash(data):
+    """A run killed during its final validation (the OOM killer: no exception handler runs) keeps the final epoch's
+    weights; --resume then has nothing left to train and finishes."""
+    root, paths = data
+    run = root / 'runs' / 'crash'
+    args = ['train.py', '--weights', '', '--cfg', 'cfg/training/yolov7-tiny.yaml', '--data', str(paths['plain']),
+            '--hyp', 'data/hyp.scratch.tiny.yaml', '--epochs', '1', '--batch-size', '4', '--img-size', '160', '160',
+            '--device', 'cpu', '--workers', '0', '--project', str(root / 'runs'), '--name', 'crash', '--exist-ok',
+            '--seed', '0']
+    kill = ("import os, runpy, sys, test; test.test = lambda *a, **k: os._exit(137); "
+            f"sys.argv = {args!r}; runpy.run_path('train.py', run_name='__main__')")
+    r = subprocess.run([sys.executable, '-c', kill], capture_output=True, text=True, cwd=ROOT, timeout=1200)
+    assert r.returncode == 137, r.stdout[-3000:] + r.stderr[-3000:]
+    import torch
+    ck = torch.load(run / 'weights' / 'last.pt', map_location='cpu', weights_only=False)
+    assert ck['epoch'] == 0 and ck['optimizer'] is not None  # the final epoch's weights, saved before validating
+    r = subprocess.run([sys.executable, 'train.py', '--resume', str(run / 'weights' / 'last.pt')],
+                       capture_output=True, text=True, cwd=ROOT, timeout=1200)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    assert 'every epoch is already trained' in r.stdout + r.stderr

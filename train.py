@@ -446,6 +446,10 @@ def train(hyp, opt, device, tb_writer=None):
     for k, d in enumerate(dataset.datasets if mixed else [dataset]):
         for f in d.img_files:
             source_of.setdefault(f, k)
+    epoch = start_epoch - 1  # (no epoch left: resumed from the final epoch's checkpoint saved before validating)
+    if start_epoch >= epochs and rank in [-1, 0]:
+        logger.warning(f'every epoch is already trained ({weights} was saved before its final validation, which did '
+                       f'not finish): nothing to train; test it with test.py --weights {last}')
     for epoch in range(start_epoch, epochs):  # epoch ------------------------------------------------------------------
         model.train()
 
@@ -598,6 +602,23 @@ def train(hyp, opt, device, tb_writer=None):
             # mAP
             ema.update_attr(model, include=['yaml', 'nc', 'hyp', 'gr', 'names', 'stride', 'class_weights'])
             final_epoch = epoch + 1 == epochs
+            save_epoch = (not opt.nosave) or (final_epoch and not opt.evolve)
+
+            def make_ckpt():
+                return {'epoch': epoch,
+                        'best_fitness': best_fitness,
+                        'training_results': results_file.read_text() if results_file.exists() else '',
+                        'model': deepcopy(model.module if is_parallel(model) else model).half(),
+                        'ema': deepcopy(ema.ema).half(),
+                        'updates': ema.updates,
+                        'optimizer': optimizer.state_dict(),
+                        'data_signature': data_signature,
+                        'wandb_id': wandb_logger.wandb_run.id if wandb_logger.wandb else None}
+
+            if save_epoch and (not opt.notest or final_epoch):
+                # the epoch's weights on disk before validating: a crash there (e.g. the OOM killer, which no
+                # exception handler sees) loses no training. Rewritten with the validation result below.
+                torch.save(make_ckpt(), last)
             if not opt.notest or final_epoch:  # Calculate mAP
                 wandb_logger.current_epoch = epoch + 1
                 results, maps, times, area_results = test.test(data_dict,
@@ -674,16 +695,8 @@ def train(hyp, opt, device, tb_writer=None):
             wandb_logger.end_epoch(best_result=best_fitness == fi)
 
             # Save model
-            if (not opt.nosave) or (final_epoch and not opt.evolve):  # if save
-                ckpt = {'epoch': epoch,
-                        'best_fitness': best_fitness,
-                        'training_results': results_file.read_text(),
-                        'model': deepcopy(model.module if is_parallel(model) else model).half(),
-                        'ema': deepcopy(ema.ema).half(),
-                        'updates': ema.updates,
-                        'optimizer': optimizer.state_dict(),
-                        'data_signature': data_signature,
-                        'wandb_id': wandb_logger.wandb_run.id if wandb_logger.wandb else None}
+            if save_epoch:  # if save
+                ckpt = make_ckpt()
 
                 # Save last, best and delete
                 torch.save(ckpt, last)
