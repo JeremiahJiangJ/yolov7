@@ -153,17 +153,30 @@ def test_curated_target_and_helpers(curated):
 
 # ------------------------------------------------------------------ tools/pretile_curated.py and tile_cache:
 def test_pretile_wanted_windows(tmp_path):
+    from PIL import Image
     from tools.pretile_curated import image_size, wanted
     # a JPEG: only windows that are a small enough part of the image (the original JPEG is as fast to read as a tile)
-    assert not wanted(1000, 1000, True, [0, 0, 1000, 1000], 1.25)
-    assert not wanted(1000, 1000, True, [0, 0, 900, 900], 1.25)  # 81% of the image
-    assert wanted(1000, 1000, True, [0, 0, 640, 640], 1.25)  # 41%
-    # PNG, TIFF, ...: always, the whole image too
-    assert wanted(1000, 1000, False, [0, 0, 1000, 1000], 1.25)
-    img = np.zeros((20, 30, 3), np.uint8)
-    for name, is_jpeg in (('a.jpg', True), ('a.png', False), ('a.tif', False)):
-        cv2.imwrite(str(tmp_path / name), img)
-        assert image_size(tmp_path / name) == (30, 20, is_jpeg), name
+    assert not wanted(1000, 1000, 'jpeg', [0, 0, 1000, 1000], 1.25)
+    assert not wanted(1000, 1000, 'jpeg', [0, 0, 900, 900], 1.25)  # 81% of the image
+    assert wanted(1000, 1000, 'jpeg', [0, 0, 640, 640], 1.25)  # 41%
+    # uncompressed: decodes faster than a tile, so only windows under a quarter of the image
+    assert not wanted(1000, 1000, 'raw', [0, 0, 640, 640], 1.25)
+    assert wanted(1000, 1000, 'raw', [0, 0, 400, 400], 1.25)
+    # slow to decode: always, the whole image too
+    assert wanted(1000, 1000, 'slow', [0, 0, 1000, 1000], 1.25)
+    rgb = np.zeros((20, 30, 3), np.uint8)
+    cases = [('a.jpg', {}, 'jpeg'), ('a.png', {}, 'slow'), ('a.webp', {}, 'slow'),
+             ('raw.tif', {'compression': None}, 'raw'), ('lzw.tif', {'compression': 'tiff_lzw'}, 'slow'),
+             ('jpg.tif', {'compression': 'jpeg'}, 'jpeg'), ('a.bmp', {}, 'raw'), ('a.ppm', {}, 'raw')]
+    for name, kw, kind in cases:
+        Image.fromarray(rgb).save(tmp_path / name, **kw)
+        assert image_size(tmp_path / name) == (30, 20, kind), name
+    # converted or stretched by training whatever the format: 16-bit (even uncompressed), palette, CMYK JPEG
+    Image.fromarray(np.zeros((20, 30), np.uint16)).save(tmp_path / 'g16.tif', compression=None)
+    Image.fromarray(rgb).convert('P').save(tmp_path / 'p.png')
+    Image.fromarray(rgb).convert('CMYK').save(tmp_path / 'cmyk.jpg')
+    for name in ('g16.tif', 'p.png', 'cmyk.jpg'):
+        assert image_size(tmp_path / name)[2] == 'slow', name
 
 
 def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
@@ -202,6 +215,18 @@ def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
         train.__class__(**{**vars(train), 'tile_cache': None}), 640, 4, augment=False, resize='native').labels))
     # a different window (another valid_region setting) is a miss, never a wrong tile
     assert not tile_path(out, i0, [1, 0, 1024, 1024], '.webp').exists()
+    # a grayscale image's tile is stored with one channel, read back as the same 3 channels
+    g = np.random.default_rng(0).integers(0, 255, (300, 400), np.uint8)
+    from tools.pretile_curated import tile_image
+    gf = tmp_path / 'g.png'
+    cv2.imwrite(str(gf), g)
+    for ext, tol in (('.webp', 0), ('.jpg', 8)):
+        gt = tmp_path / f'g_tile{ext}'
+        assert tile_image((str(gf), [([10, 20, 210, 220], str(gt))], 1.25, ext))[:3] == (1, 0, None)
+        if ext == '.jpg':  # (WebP has no one-channel mode: OpenCV stores 3)
+            assert cv2.imread(str(gt), cv2.IMREAD_UNCHANGED).ndim == 2
+        back = cv2.imread(str(gt), cv2.IMREAD_COLOR)
+        assert np.abs(back.astype(int) - read_window(str(gf), [10, 20, 210, 220]).astype(int)).max() <= tol, ext
     # the default format: JPEG quality 100, 4:4:4, within a few grey levels of the original window
     oj = tmp_path / 'tiles_jpg'
     main(['--data', str(y), '--out', str(oj), '--workers', '1'])

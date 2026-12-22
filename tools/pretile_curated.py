@@ -3,7 +3,8 @@ whole large image (4K frames, 5000 px aerial, satellite scenes) to use one 1024 
 
 For every curated source of a train_sources data yaml (train selection, and its val / test with --splits), each
 sample whose window is a small part of its image (image area >= --min-ratio x window area), and every sample of a
-non-JPEG image (PNG, TIFF, ...: slow to decode, so a tile helps even for the whole image), is written to
+slow-to-decode image (PNG, compressed TIFF, WebP, 16-bit, palette or CMYK: a tile helps even for the whole image), is
+written to (uncompressed TIFF / BMP / PPM decode fastest: only windows under 1/4 of their image are pre-tiled)
 <out>/<dataset>/<relative path>.<x0>_<y0>_<x1>_<y1>.jpg: JPEG quality 100 with full-resolution colour (4:4:4), within
 a few grey levels of the pixels read_window() returns (typically 1) and about twice as fast to decode as lossless WebP;
 --format webp writes lossless WebP (.webp, the exact pixels) instead. The curated dataset itself is never modified, and
@@ -46,21 +47,41 @@ def write_params(ext):
 
 
 JPEG_FORMATS = ('JPEG', 'MPO')  # MPO: multi-picture JPEG from some cameras, decoded as a JPEG
+RAW_MIN_RATIO = 4.0  # uncompressed images decode ~5x faster than a JPEG quality-100 tile (~2 vs ~9 ms / MP)
 
 
-def wanted(W, H, is_jpeg, w, min_ratio):
-    """Pre-tile this window? A window of a JPEG: only if it is a small enough part of its image (a whole JPEG read as it
-    is beats a quality-100 copy of it); any window of a slower-to-decode non-JPEG image: always."""
-    return not is_jpeg or W * H >= min_ratio * (w[2] - w[0]) * (w[3] - w[1])
+def decode_kind(im):
+    """How fast an opened PIL image decodes, compared with a JPEG quality-100 tile:
+    'jpeg': about as fast (JPEG, MPO, JPEG-compressed TIFF); 'raw': faster (uncompressed TIFF, BMP, PPM / PGM);
+    'slow': slower (PNG, compressed TIFF, WebP, ...), or anything training converts after decoding (16-bit images,
+    stretched per window; palette, CMYK, RGBA: converted to RGB), whatever the file format."""
+    if not (im.mode in ('RGB', 'L')):
+        return 'slow'
+    comp = str(im.info.get('compression') or '').lower()
+    if im.format in JPEG_FORMATS or (im.format == 'TIFF' and comp in ('jpeg', 'tiff_jpeg')):
+        return 'jpeg'
+    if (im.format == 'TIFF' and comp == 'raw') or (im.format == 'BMP' and comp in ('', '0')) or im.format == 'PPM':
+        return 'raw'
+    return 'slow'
+
+
+def wanted(W, H, kind, w, min_ratio):
+    """Pre-tile this window? Only if reading the tile beats decoding the original: a window of a JPEG when its image is
+    at least min_ratio times its area (a whole JPEG read as it is beats a quality-100 copy of it); of an uncompressed
+    image, at least RAW_MIN_RATIO times (or min_ratio, if larger); of a slow-to-decode image (decode_kind()): always."""
+    if kind == 'slow':
+        return True
+    r = min_ratio if kind == 'jpeg' else max(min_ratio, RAW_MIN_RATIO)
+    return W * H >= r * (w[2] - w[0]) * (w[3] - w[1])
 
 
 def image_size(file):
-    """(width, height, is JPEG) from the image header, or the error message."""
+    """(width, height, decode_kind()) from the image header, or the error message."""
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
     try:
         with Image.open(file) as im:
-            return (*im.size, im.format in JPEG_FORMATS)
+            return (*im.size, decode_kind(im))
     except OSError as e:
         return str(e)
 
@@ -79,14 +100,17 @@ def tile_image(job):
     try:
         with Image.open(file) as im:
             W, H = im.size
-            is_jpeg = im.format in JPEG_FORMATS
-            todo = [(w, t) for w, t in todo if wanted(W, H, is_jpeg, w, min_ratio)]
-            if not todo:  # whole-image samples of a JPEG: nothing to pre-tile
+            kind = decode_kind(im)
+            todo = [(w, t) for w, t in todo if wanted(W, H, kind, w, min_ratio)]
+            if not todo:  # e.g. whole-image samples of a JPEG: nothing to pre-tile
                 return 0, existing, None, len(tiles)
             im = prepare_image(im)
             im.load()
+            gray = im.mode == 'L' or im.mode.startswith('I;16') or im.mode == 'I'
             for w, t in todo:
                 img = window_of(im, w)
+                if gray:  # JPEG: one channel, a third of the data to decode (WebP stores 3); read back as 3 channels (IMREAD_COLOR)
+                    img = img[:, :, 0]
                 t.parent.mkdir(parents=True, exist_ok=True)
                 tmp = t.with_name(t.name + f'.{os.getpid()}.tmp{ext}')
                 if not cv2.imwrite(str(tmp), img, params):
@@ -107,7 +131,8 @@ def main(argv=None):
     ap.add_argument('--min-ratio', type=float, default=None,
                     help='pre-tile a window of a JPEG only if its image is at least this many times its area (default '
                          '1.25 with --format jpg, 2 with webp: below that, decoding the original JPEG is about as fast '
-                         'as the tile). Windows of non-JPEG images (PNG, TIFF, ...) are always pre-tiled')
+                         'as the tile). Uncompressed images (TIFF, BMP, PPM): at least 4. Windows of slow-to-decode '
+                         'images (PNG, compressed TIFF, WebP, 16-bit, palette, CMYK) are always pre-tiled')
     ap.add_argument('--workers', type=int, default=os.cpu_count() or 1, help='processes (default: one per core)')
     ap.add_argument('--format', choices=['jpg', 'webp'], default='jpg',
                     help='jpg (default): JPEG quality 100, 4:4:4, fast to decode, within a few grey levels of the '
@@ -146,7 +171,8 @@ def main(argv=None):
                 jobs.setdefault(f, {})[str(tile_path(out, i, w, ext))] = [int(v) for v in w]
             print(f'[{src.name}] {split}: {len(sel.ids)} samples')
     n_win = sum(len(t) for t in jobs.values())
-    print(f'{n_win} windows in {len(jobs)} images (pre-tiled: windows under 1/{opt.min_ratio:g} of a JPEG, every window of other formats)',
+    print(f'{n_win} windows in {len(jobs)} images (pre-tiled: windows under 1/{opt.min_ratio:g} of a JPEG, 1/{max(opt.min_ratio, RAW_MIN_RATIO):g} of an '
+          f'uncompressed image, every window of slow-to-decode images)',
           flush=True)
     if opt.dry_run:  # sizes from the image headers only (read in parallel, with progress: tens of thousands of files)
         from concurrent.futures import ThreadPoolExecutor
@@ -161,9 +187,9 @@ def main(argv=None):
                 if isinstance(size, str):
                     print(f'  unreadable: {f}: {size}')
                     continue
-                W, H, is_jpeg = size
+                W, H, kind = size
                 for t, w in jobs[f].items():
-                    if wanted(W, H, is_jpeg, w, opt.min_ratio):
+                    if wanted(W, H, kind, w, opt.min_ratio):
                         n += 1
                         px += (w[2] - w[0]) * (w[3] - w[1])
                         d = Path(t).relative_to(out).parts[0]
