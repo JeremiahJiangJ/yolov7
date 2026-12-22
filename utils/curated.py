@@ -449,17 +449,21 @@ def window_of(im, window):
     return np.ascontiguousarray(crop[:, :, ::-1])
 
 
-TILE_EXT = '.webp'  # lossless WebP: same pixels as read_window(), ~5x faster to read than a 4K JPEG, ~0.8 MB / MP
+# tile formats (tools/pretile_curated.py --format), per MP of aerial / UAV content on one core:
+#   .jpg  JPEG quality 100, 4:4:4: ~9 ms to decode, ~0.8 MB, pixels within a few levels of read_window() (typically 1)
+#   .webp lossless WebP: ~19 ms to decode, ~0.85 MB, the exact pixels of read_window()
+TILE_EXTS = ('.jpg', '.webp')  # looked up in this order
+TILE_EXT = TILE_EXTS[0]
 TILE_MANIFEST = '_pretile.json'
 
 
-def tile_path(cache, item_id, window):
-    """Where tools/pretile_curated.py stores an item's window: <cache>/<dataset>/<relative path>.<x0>_<y0>_<x1>_<y1>.webp
+def tile_path(cache, item_id, window, ext=TILE_EXT):
+    """Where tools/pretile_curated.py stores an item's window: <cache>/<dataset>/<relative path>.<x0>_<y0>_<x1>_<y1><ext>
     (the window in the name: a changed window, e.g. another valid_region setting, is a miss, never a wrong tile)."""
     dataset, rest = item_id.split('/', 1)
     rel = rest.rsplit('#', 1)[0]
     x0, y0, x1, y1 = (int(v) for v in window)
-    return Path(cache) / dataset / f'{rel}.{x0}_{y0}_{x1}_{y1}{TILE_EXT}'
+    return Path(cache) / dataset / f'{rel}.{x0}_{y0}_{x1}_{y1}{ext}'
 
 
 
@@ -494,9 +498,11 @@ class CuratedImagesAndLabels(LoadImagesAndLabels):
                 logger.warning(f'{prefix}curated tile_cache {cache} was made from {roots}, not {sel.spec.root}: '
                                f'tiles are matched by dataset, path and window, so check it is the same data')
             for i, w in zip(sel.ids, sel.windows):
-                t = tile_path(cache, i, w)
-                if t.is_file():
-                    self._tile[i] = str(t)
+                for ext in TILE_EXTS:
+                    t = tile_path(cache, i, w, ext)
+                    if t.is_file():
+                        self._tile[i] = str(t)
+                        break
             logger.info(f'{prefix}curated tile_cache: {len(self._tile)} of {len(sel.ids)} items pre-tiled in {cache} '
                         f'(the rest are read from the original images)')
 

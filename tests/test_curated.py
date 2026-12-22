@@ -162,9 +162,9 @@ def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
     out = tmp_path / 'tiles'
     main(['--data', str(y), '--out', str(out), '--dry-run'])
     assert '3 tiles to write' in capsys.readouterr().out and not out.exists()  # dsB's 3 tiles; whole images left alone
-    main(['--data', str(y), '--out', str(out), '--workers', '1'])
+    main(['--data', str(y), '--out', str(out), '--workers', '1', '--format', 'webp'])
     assert '3 tiles written, 0 existing skipped, 0 images failed' in capsys.readouterr().out
-    main(['--data', str(y), '--out', str(out), '--workers', '1'])
+    main(['--data', str(y), '--out', str(out), '--workers', '1', '--format', 'webp'])
     assert '0 tiles written, 3 existing skipped' in capsys.readouterr().out  # resumable
 
     train, _ = parse_source({**data['train_sources'][1], 'tile_cache': str(out)}, 'open')
@@ -177,7 +177,7 @@ def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
         assert np.array_equal(d.read_image(k), read_window(f, w)), i
     # really read from the tile (a marked tile comes back marked), and the labels are untouched
     i0 = sorted(tiled)[0]
-    t = tile_path(out, i0, sel.windows[sel.ids.index(i0)])
+    t = tile_path(out, i0, sel.windows[sel.ids.index(i0)], '.webp')
     marked = cv2.imread(str(t))
     marked[:8, :8] = (0, 0, 255)
     cv2.imwrite(str(t), marked, [cv2.IMWRITE_WEBP_QUALITY, 101])
@@ -186,7 +186,17 @@ def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
     assert all(np.array_equal(a, b) for a, b in zip(d.labels, CuratedImagesAndLabels(
         train.__class__(**{**vars(train), 'tile_cache': None}), 640, 4, augment=False, resize='native').labels))
     # a different window (another valid_region setting) is a miss, never a wrong tile
-    assert not tile_path(out, i0, [1, 0, 1024, 1024]).exists()
+    assert not tile_path(out, i0, [1, 0, 1024, 1024], '.webp').exists()
+    # the default format: JPEG quality 100, 4:4:4, within a few grey levels of the original window
+    oj = tmp_path / 'tiles_jpg'
+    main(['--data', str(y), '--out', str(oj), '--workers', '1'])
+    assert '3 tiles written' in capsys.readouterr().out
+    dj = CuratedImagesAndLabels(train.__class__(**{**vars(train), 'tile_cache': str(oj)}), 640, 4, augment=False,
+                                resize='native')
+    assert set(dj._tile) == tiled and all(t.endswith('.jpg') for t in dj._tile.values())
+    for i, f, w in zip(sel.ids, sel.files, sel.windows):
+        diff = np.abs(dj.read_image(dj.img_files.index(i)).astype(int) - read_window(f, w).astype(int))
+        assert diff.max() <= 8 and diff.mean() < 1.0, (i, diff.max(), diff.mean())
     with pytest.raises(AssertionError, match='tile_cache'):
         CuratedImagesAndLabels(parse_source({**data['train_sources'][1], 'tile_cache': str(tmp_path / 'no')},
                                             'open')[0], 640, 4, augment=False, resize='native')

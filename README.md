@@ -429,8 +429,11 @@ defines it. A curated source is an ordinary source otherwise: weight, `resize`, 
   is built (vectorised; scales with the annotations of the selected images). Needs `pandas` and `pyarrow`.
 - **Pre-tiling (`tile_cache:`, faster loading).** A tile of a large image costs a decode of the whole image (a
   3840 x 2160 JPEG: about 65 ms per 1024 px tile, each time it is sampled). `tools/pretile_curated.py` stores each tile
-  once as its own lossless WebP (the same pixels; about 13 ms to read, about 0.8 MB per megapixel), decoding every
-  image once for all its tiles:
+  once as its own image, decoding every image once for all its tiles. The default tile format is JPEG quality 100 with
+  full-resolution colour (4:4:4): about 9 ms per megapixel to decode, about 0.8 MB per megapixel, within a few grey
+  levels of the original (typically 1). `--format webp` writes lossless WebP instead (the exact pixels, about twice as
+  slow to decode, about the same size). The curated dataset is never modified, and calibration
+  (`tools/calibrate_curated.py`) always reads the original images, never tiles:
 
   ```shell
   python tools/pretile_curated.py --data data/mixed/curated_pretrain.yaml --out /raid/curated_tiles --dry-run  # count, GB
@@ -443,7 +446,8 @@ defines it. A curated source is an ordinary source otherwise: weight, `resize`, 
   `bal50` reuses it, and a changed window (another `valid_region` setting) is a miss, read from the original image,
   never a wrong tile. Only windows under half their image are pre-tiled (`--min-ratio 2`): whole-image samples gain
   little. Start-up logs how many items come from the cache. Resumable (existing tiles are skipped); one process per
-  core. Calibration (section 13) keeps reading the originals: the pixels are the same.
+  core. A folder holding both formats reads `.jpg` first; to switch format, pre-tile into a new `--out` folder and
+  point `tile_cache:` at it.
 - **Equal budgets for variant comparisons** (dedup vs bal50, as the curation repo recommends: equal iterations, not
   equal epochs): an integer `epoch_size` (e.g. 100000) times `--epochs` is the same number of samples whatever the
   variant's size. [`data/mixed/curated_pretrain.yaml`](data/mixed/curated_pretrain.yaml) is a pretraining example with
@@ -978,7 +982,7 @@ train_sources:
 | `tests/`, `.github/workflows/tests.yml` | Test suite and its CI workflow ([What was tested](#what-was-tested)) |
 | `tools/class_audit.py` | Class x size audit from label files and image headers (see below) |
 | `tools/inspect_sample.py` | Shows how training loads one image: its label file, the labels training uses (cache), its size as cached and loaded, the frame with its labels drawn, and augmented samples built around it (for an object that looks unlabelled in `train_batch*.jpg`) |
-| `tools/pretile_curated.py` | Pre-tiles curated sources: each tile of a large image stored once as lossless WebP, read via `tile_cache:` instead of decoding the whole image (section 8) |
+| `tools/pretile_curated.py` | Pre-tiles curated sources: each tile of a large image stored once (JPEG quality 100 4:4:4, or lossless WebP with `--format webp`), read via `tile_cache:` instead of decoding the whole image (section 8) |
 | `tools/calibrate_curated.py` | Calibrates source datasets for the sensor-profile augmentation: one file per curated dataset and modality (or per plain source), exhaustive and resumable (section 13) |
 | `tools/propose_weights.py` | Proposes `train_sources` weights for a purpose (generalist, balanced, finetune, specialist), as shares of the samples, frames loaded or objects, with a fixed share for simulated sources (section 8) |
 | `python -m utils.mixed_data` | Dry run of a multi-source config: the data plan without training (section 8) |
@@ -1045,7 +1049,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling |
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
 | `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
-| `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target; `tools/pretile_curated.py` (dry run, tiles only for windows of large images, resume) and `tile_cache:` (the same pixels as the original window, really read from the tile, labels unchanged, a changed window is a miss) |
+| `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target; `tools/pretile_curated.py` (dry run, tiles only for windows of large images, resume) and `tile_cache:` (WebP: the same pixels as the original window; JPEG, the default: within a few grey levels; really read from the tile, labels unchanged, a changed window is a miss) |
 | `tests/test_sensor_profile.py` | sensor-profile augmentation: config errors; the region mask matches the canvas through the native, `fit` 4- and 9-tile mosaics and follows rotation / zoom; padding untouched; training only; `profile_prob` 0 / 1 with mixup; seeded samples identical; curated per-dataset calibrations with a missing one logged and skipped; the mixed loader keeps every label; `tools/calibrate_curated.py` writes and resumes; fixed-image cases shared with the annotation software, formats 1 and 3 (exact hash with the same OpenCV / NumPy, statistics within tolerance otherwise); start-up warnings for stale calibrations and profiles |
 | `tests/test_sensor_real_frames.py` | sensor-profile augmentation on real footage (`tests/data/real_frames`, CC BY 3.0, credits there): calibration fills the scales from the law, the blur plan's regression value, and `apply` brings the source's detail curve to the sensor's at s 0.5 and 1 |
 | `tests/test_transfer.py` | `--transfer-head`: 1 -> 6 classes with a class map, 6 -> 1 by name, and one parent into several subclasses from a yaml map file give the checkpoint's box / objectness and mapped class outputs exactly; unmapped classes keep the fresh initialisation; mismatched heads and bad maps refused |
