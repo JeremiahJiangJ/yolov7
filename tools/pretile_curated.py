@@ -2,7 +2,8 @@
 whole large image (4K frames, 5000 px aerial, satellite scenes) to use one 1024 px tile of it (README section 8).
 
 For every curated source of a train_sources data yaml (train selection, and its val / test with --splits), each
-sample whose window is a small part of its image (image area >= --min-ratio x window area) is written to
+sample whose window is a small part of its image (image area >= --min-ratio x window area), and every sample of a
+non-JPEG image (PNG, TIFF, ...: slow to decode, so a tile helps even for the whole image), is written to
 <out>/<dataset>/<relative path>.<x0>_<y0>_<x1>_<y1>.jpg: JPEG quality 100 with full-resolution colour (4:4:4), within
 a few grey levels of the pixels read_window() returns (typically 1) and about twice as fast to decode as lossless WebP;
 --format webp writes lossless WebP (.webp, the exact pixels) instead. The curated dataset itself is never modified, and
@@ -44,13 +45,22 @@ def write_params(ext):
     return [cv2.IMWRITE_JPEG_QUALITY, 100, cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444]
 
 
+JPEG_FORMATS = ('JPEG', 'MPO')  # MPO: multi-picture JPEG from some cameras, decoded as a JPEG
+
+
+def wanted(W, H, is_jpeg, w, min_ratio):
+    """Pre-tile this window? A window of a JPEG: only if it is a small enough part of its image (a whole JPEG read as it
+    is beats a quality-100 copy of it); any window of a slower-to-decode non-JPEG image: always."""
+    return not is_jpeg or W * H >= min_ratio * (w[2] - w[0]) * (w[3] - w[1])
+
+
 def image_size(file):
-    """(width, height) from the image header, or the error message."""
+    """(width, height, is JPEG) from the image header, or the error message."""
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
     try:
         with Image.open(file) as im:
-            return im.size
+            return (*im.size, im.format in JPEG_FORMATS)
     except OSError as e:
         return str(e)
 
@@ -69,8 +79,9 @@ def tile_image(job):
     try:
         with Image.open(file) as im:
             W, H = im.size
-            todo = [(w, t) for w, t in todo if W * H >= min_ratio * (w[2] - w[0]) * (w[3] - w[1])]
-            if not todo:  # whole-image samples: nothing to pre-tile
+            is_jpeg = im.format in JPEG_FORMATS
+            todo = [(w, t) for w, t in todo if wanted(W, H, is_jpeg, w, min_ratio)]
+            if not todo:  # whole-image samples of a JPEG: nothing to pre-tile
                 return 0, existing, None, len(tiles)
             im = prepare_image(im)
             im.load()
@@ -93,9 +104,10 @@ def main(argv=None):
     ap.add_argument('--source', nargs='*', help='curated sources to pre-tile (default: all of them)')
     ap.add_argument('--splits', nargs='+', default=['train', 'val'], choices=['train', 'val', 'test'],
                     help='selections to pre-tile (default: train val)')
-    ap.add_argument('--min-ratio', type=float, default=2.0,
-                    help='pre-tile a window only if its image is at least this many times its area (default 2: '
-                         'whole-image samples are left alone, re-encoding them gains little)')
+    ap.add_argument('--min-ratio', type=float, default=None,
+                    help='pre-tile a window of a JPEG only if its image is at least this many times its area (default '
+                         '1.25 with --format jpg, 2 with webp: below that, decoding the original JPEG is about as fast '
+                         'as the tile). Windows of non-JPEG images (PNG, TIFF, ...) are always pre-tiled')
     ap.add_argument('--workers', type=int, default=os.cpu_count() or 1, help='processes (default: one per core)')
     ap.add_argument('--format', choices=['jpg', 'webp'], default='jpg',
                     help='jpg (default): JPEG quality 100, 4:4:4, fast to decode, within a few grey levels of the '
@@ -119,6 +131,8 @@ def main(argv=None):
         sys.exit('error: no curated sources in this yaml')
     out = Path(opt.out)
     ext = '.' + opt.format
+    if opt.min_ratio is None:
+        opt.min_ratio = 1.25 if opt.format == 'jpg' else 2.0
     write_params(ext)  # fails early if this OpenCV cannot write the format
     jobs, roots = {}, set()  # image file: {tile path: window}
     for src in srcs:
@@ -132,7 +146,7 @@ def main(argv=None):
                 jobs.setdefault(f, {})[str(tile_path(out, i, w, ext))] = [int(v) for v in w]
             print(f'[{src.name}] {split}: {len(sel.ids)} samples')
     n_win = sum(len(t) for t in jobs.values())
-    print(f'{n_win} windows in {len(jobs)} images (windows under 1/{opt.min_ratio:g} of their image are pre-tiled)',
+    print(f'{n_win} windows in {len(jobs)} images (pre-tiled: windows under 1/{opt.min_ratio:g} of a JPEG, every window of other formats)',
           flush=True)
     if opt.dry_run:  # sizes from the image headers only (read in parallel, with progress: tens of thousands of files)
         from concurrent.futures import ThreadPoolExecutor
@@ -147,12 +161,11 @@ def main(argv=None):
                 if isinstance(size, str):
                     print(f'  unreadable: {f}: {size}')
                     continue
-                W, H = size
+                W, H, is_jpeg = size
                 for t, w in jobs[f].items():
-                    a = (w[2] - w[0]) * (w[3] - w[1])
-                    if W * H >= opt.min_ratio * a:
+                    if wanted(W, H, is_jpeg, w, opt.min_ratio):
                         n += 1
-                        px += a
+                        px += (w[2] - w[0]) * (w[3] - w[1])
                         d = Path(t).relative_to(out).parts[0]
                         per[d] = per.get(d, 0) + 1
         for d, k in sorted(per.items(), key=lambda kv: -kv[1]):

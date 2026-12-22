@@ -152,6 +152,20 @@ def test_curated_target_and_helpers(curated):
 
 
 # ------------------------------------------------------------------ tools/pretile_curated.py and tile_cache:
+def test_pretile_wanted_windows(tmp_path):
+    from tools.pretile_curated import image_size, wanted
+    # a JPEG: only windows that are a small enough part of the image (the original JPEG is as fast to read as a tile)
+    assert not wanted(1000, 1000, True, [0, 0, 1000, 1000], 1.25)
+    assert not wanted(1000, 1000, True, [0, 0, 900, 900], 1.25)  # 81% of the image
+    assert wanted(1000, 1000, True, [0, 0, 640, 640], 1.25)  # 41%
+    # PNG, TIFF, ...: always, the whole image too
+    assert wanted(1000, 1000, False, [0, 0, 1000, 1000], 1.25)
+    img = np.zeros((20, 30, 3), np.uint8)
+    for name, is_jpeg in (('a.jpg', True), ('a.png', False), ('a.tif', False)):
+        cv2.imwrite(str(tmp_path / name), img)
+        assert image_size(tmp_path / name) == (30, 20, is_jpeg), name
+
+
 def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
     import yaml
     from tools.pretile_curated import main
@@ -161,17 +175,18 @@ def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
     y.write_text(yaml.safe_dump(data))
     out = tmp_path / 'tiles'
     main(['--data', str(y), '--out', str(out), '--dry-run'])
-    assert '3 tiles to write' in capsys.readouterr().out and not out.exists()  # dsB's 3 tiles; whole images left alone
+    # the fixture's images are PNG: every window is pre-tiled (dsB's 3 windows of big.png and dsA's 11 whole images)
+    assert '14 tiles to write' in capsys.readouterr().out and not out.exists()
     main(['--data', str(y), '--out', str(out), '--workers', '1', '--format', 'webp'])
-    assert '3 tiles written, 0 existing skipped, 0 images failed' in capsys.readouterr().out
+    assert '14 tiles written, 0 existing skipped, 0 images failed' in capsys.readouterr().out
     main(['--data', str(y), '--out', str(out), '--workers', '1', '--format', 'webp'])
-    assert '0 tiles written, 3 existing skipped' in capsys.readouterr().out  # resumable
+    assert '0 tiles written, 14 existing skipped' in capsys.readouterr().out  # resumable
 
     train, _ = parse_source({**data['train_sources'][1], 'tile_cache': str(out)}, 'open')
     d = CuratedImagesAndLabels(train, 640, 4, augment=False, resize='native')
     sel = d.selection
-    tiled = {i for i in sel.ids if i.startswith('dsB/')}
-    assert set(d._tile) == tiled and len(tiled) == 3
+    tiled = set(sel.ids)
+    assert set(d._tile) == tiled and len(tiled) == 11  # this train selection: 3 windows of big.png, 8 whole images
     for i, f, w in zip(sel.ids, sel.files, sel.windows):  # the same pixels as the original image's window
         k = d.img_files.index(i)
         assert np.array_equal(d.read_image(k), read_window(f, w)), i
@@ -190,7 +205,7 @@ def test_pretile_and_tile_cache(sources, curated, tmp_path, capsys):
     # the default format: JPEG quality 100, 4:4:4, within a few grey levels of the original window
     oj = tmp_path / 'tiles_jpg'
     main(['--data', str(y), '--out', str(oj), '--workers', '1'])
-    assert '3 tiles written' in capsys.readouterr().out
+    assert '14 tiles written' in capsys.readouterr().out
     dj = CuratedImagesAndLabels(train.__class__(**{**vars(train), 'tile_cache': str(oj)}), 640, 4, augment=False,
                                 resize='native')
     assert set(dj._tile) == tiled and all(t.endswith('.jpg') for t in dj._tile.values())
