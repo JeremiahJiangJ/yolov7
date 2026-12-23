@@ -65,6 +65,26 @@ def test_train_mixed_then_test(data):
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
 
 
+def test_val_policy_fitness_from_several_sources(data):
+    """val_policy: fitness from camA's and camB's val sets (the target sim has none), geomean with weights, and pooled;
+    each source's fitness and the combined row in source_results.txt, the combined metrics in results.txt."""
+    root, paths = data
+    base = yaml.safe_load(paths['mixed'].read_text())
+    base.pop('weight_schedule')
+    base['train_sources'][0].pop('target')
+    base['train_sources'][2]['target'] = True  # sim: a target without a val of its own
+    for combine, extra in (('geomean', {'weights': {'camA': 3, 'camB': 1}}), ('pooled', {})):
+        d = {**base, 'val_policy': {'sources': ['camA', 'camB'], 'combine': combine, **extra}}
+        p = root / f'policy_{combine}.yaml'
+        p.write_text(yaml.safe_dump(d))
+        run, log = train(root, p, f'policy_{combine}', epochs=1)
+        assert f'fitness = {combine} of camA (8 images' in log and f'({combine} of camA ' in log, log[-3000:]
+        rows = [ln.split() for ln in (run / 'source_results.txt').read_text().splitlines()]
+        assert rows[0][-1] == 'fitness' and [r[1] for r in rows[1:]] == ['camA', 'camB', f'[{combine}]']
+        assert all(r[-1] != '-' for r in rows[1:])
+        assert len((run / 'results.txt').read_text().splitlines()) == 1 and (run / 'weights' / 'best.pt').exists()
+
+
 def test_train_plain_p2_wiou_slide_is_reproducible(data):
     root, paths = data
     runs = [train(root, paths['plain'], f'plain{i}', cfg='cfg/training/yolov7-tiny-p2.yaml', hyp=paths['hyp_wiou'])[0]

@@ -33,6 +33,39 @@ def area_fitness(results, area_results, w=None, area_w=None):
     return fitness(np.array(results).reshape(1, -1), w)
 
 
+def combine_fitness(values, weights, combine='mean'):
+    """One fitness from several sources' (val_policy): mean / geomean (weighted, weights summing to 1) or min.
+    geomean: a source at 0 makes it 0 (floored at 1e-6, so epochs stay comparable); rewards balance across sources."""
+    v = np.asarray(values, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    if combine == 'min':
+        return float(v.min())
+    if combine == 'geomean':
+        return float(np.exp((w * np.log(np.maximum(v, 1e-6))).sum() / w.sum()))
+    assert combine == 'mean', f'combine {combine!r}'
+    return float((w * v).sum() / w.sum())
+
+
+def pooled_metrics(stats_list, nc, area_int=None, v5_metric=False):
+    """P, R, mAP@.5, mAP@.5:.95, mAP per class and per-area results over several val sets' detections together
+    (test.test(stats_out=...)), as if they were one val set."""
+    stats = [s for s in stats_list if len(s)]
+    maps = np.zeros(nc)
+    if not stats:
+        return (0.0, 0.0, 0.0, 0.0), maps, []
+    stats = [np.concatenate(x, 0) for x in zip(*stats)]
+    mp = mr = map50 = mean_ap = 0.0
+    if stats[0].any():
+        p, r, ap, _, ap_class = ap_per_class(*stats[:4], v5_metric=v5_metric)
+        ap50, ap = ap[:, 0], ap.mean(1)
+        mp, mr, map50, mean_ap = p.mean(), r.mean(), ap50.mean(), ap.mean()
+        maps += mean_ap
+        for i, c in enumerate(ap_class):
+            maps[c] = ap[i]
+    area_results = ap_per_area(*stats, area_int=area_int, v5_metric=v5_metric) if area_int else []
+    return (float(mp), float(mr), float(map50), float(mean_ap)), maps, area_results
+
+
 def area_bins(area_int):
     # Area cut points [a, b, ...] -> [(lo, hi, name), ...] covering [0, inf), each bin lo <= area < hi
     edges = [0.0] + sorted({float(a) for a in area_int}) + [float("inf")]

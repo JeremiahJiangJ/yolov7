@@ -45,7 +45,8 @@ def test(data,
          is_coco=False,
          v5_metric=False,
          area_int=None,  # area cut points (px^2 of the original image) for per-area metrics
-         class_frames=None):  # training frames per class: report mAP per class-frequency group (rare/common/...)
+         class_frames=None,  # training frames per class: report mAP per class-frequency group (rare/common/...)
+         stats_out=None):  # a list: the per-detection statistics are appended to it (pooled fitness, train.py)
     # Initialize/load model and set device
     training = model is not None
     if training:  # called by train.py
@@ -98,7 +99,9 @@ def test(data,
             if task == 'test':  # the source's test: set (as train.py's final test)
                 assert src.test, f'source "{src.name}" has no test: set'
                 src = dataclasses.replace(src, val=src.test, val_cache_path=None)
-            assert src.val, f'source "{src.name}" has no val path'
+            assert src.val, f'source "{src.name}" has no val path' + (
+                f' (fitness comes from val_policy: {mixed.val_policy.sources}): pick one with --source <name>'
+                if opt.source is None and mixed.val_policy is not None else '')
             path, resize, label_folder, prefix = src.val, src.resize, src.label_folder, f'{task}[{src.name}]: '
             border, gray = src.inversion_border, src.to_gray
         else:
@@ -256,6 +259,8 @@ def test(data,
 
     # Compute statistics
     stats = [np.concatenate(x, 0) for x in zip(*stats)]  # to numpy
+    if stats_out is not None:
+        stats_out.append(stats)
     area_results = []
     if len(stats) and stats[0].any():
         p, r, ap, f1, ap_class = ap_per_class(*stats[:4], plot=plots, v5_metric=v5_metric, save_dir=save_dir,

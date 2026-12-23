@@ -127,6 +127,65 @@ class WeightSchedule:
         return self.mode, tuple((e, tuple(np.round(w, 12).tolist())) for e, w in self.points)
 
 
+VAL_COMBINE = ('mean', 'geomean', 'min', 'pooled')
+
+
+@dataclass
+class ValPolicy:
+    """Which sources' val sets decide fitness (best.pt, --patience) and how (top-level `val_policy:`).
+    combine: mean / geomean: (weighted) arithmetic / geometric mean of each source's own fitness; min: the worst
+    source's; pooled: one fitness over all their detections together (like one val set made of all of them).
+    weights: per source (normalised), or 'count' (by val images, filled in once the loaders exist); None: equal."""
+    sources: list
+    combine: str = 'mean'
+    weights: object = None
+
+    def source_weights(self, counts=None):
+        """Normalised weights, in the order of `sources`. counts: {name: val images} (weights: count)."""
+        if self.weights == 'count':
+            assert counts, 'val_policy weights: count needs the val image counts'
+            w = [float(counts[n]) for n in self.sources]
+        elif self.weights:
+            w = [float(self.weights[n]) for n in self.sources]
+        else:
+            w = [1.0] * len(self.sources)
+        t = sum(w)
+        return [x / t for x in w]
+
+
+def parse_val_policy(spec, sources):
+    """The data yaml's val_policy: block -> ValPolicy, or None (none given: the target's val decides fitness)."""
+    if spec is None:
+        return None
+    assert isinstance(spec, dict), f'val_policy must be a mapping (sources, combine, weights), got {spec!r}'
+    unknown = set(spec) - {'sources', 'combine', 'weights'}
+    assert not unknown, f'val_policy: unknown keys {sorted(unknown)}, expected sources, combine, weights'
+    names = spec.get('sources')
+    assert isinstance(names, list) and names, 'val_policy: sources must be a non-empty list of train_sources names'
+    names = [str(n) for n in names]
+    assert len(set(names)) == len(names), f'val_policy: sources repeats a name: {names}'
+    by_name = {s.name: s for s in sources}
+    for n in names:
+        assert n in by_name, f'val_policy: no train_source named "{n}" (have {list(by_name)})'
+        assert by_name[n].val, f'val_policy: train_source "{n}" has no val set'
+    combine = str(spec.get('combine', 'mean'))
+    assert combine in VAL_COMBINE, f'val_policy: combine must be one of {VAL_COMBINE}, got {combine!r}'
+    weights = spec.get('weights')
+    if weights is not None:
+        assert combine in ('mean', 'geomean'), \
+            f'val_policy: weights apply to combine mean or geomean, not {combine} (remove weights)'
+        if weights != 'count':
+            assert isinstance(weights, dict), "val_policy: weights must be {source: weight, ...} or 'count'"
+            assert set(map(str, weights)) == set(names), \
+                f'val_policy: weights needs exactly the sources {names}, got {sorted(map(str, weights))}'
+            weights = {str(k): float(v) for k, v in weights.items()}
+            assert all(v >= 0 for v in weights.values()) and sum(weights.values()) > 0, \
+                'val_policy: weights must be >= 0, not all 0'
+    if len(names) == 1 and combine != 'mean':
+        logger.info(f'val_policy: one source ({names[0]}): combine {combine} is the same as its own fitness')
+    return ValPolicy(names, combine, weights)
+
+
 class MixedConfig:
     """Parsed `train_sources` data yaml. Also points data_dict['train'] / ['val'] at the target source, for code that
     reads them (check_dataset, W&B)."""
@@ -202,7 +261,10 @@ class MixedConfig:
         self.target_idx = targets[0]
         if self.target.val is None:  # allow a top-level val: for the target
             self.target.val = data_dict.get('val')
-        assert self.target.val, f'target source "{self.target.name}" needs a val path'
+        # fitness: the target's val, or the sources val_policy: names (then the target needs no val of its own)
+        self.val_policy = parse_val_policy(data_dict.get('val_policy'), self.sources)
+        assert self.target.val or self.val_policy, \
+            f'target source "{self.target.name}" needs a val path (or set val_policy: to pick the fitness sources)'
 
         if self.sampling == 'proportional':
             ignored = [k for k in ('weight_schedule', 'epoch_size') if k in data_dict]
@@ -221,6 +283,16 @@ class MixedConfig:
         # (a curated target: its root folder, for code that only checks that the paths exist)
         data_dict['train'] = self.target.path
         data_dict['val'] = self.target.path if self.target.curated is not None else self.target.val
+        if not data_dict['val']:  # val_policy without a target val: any fitness source's (path checks only)
+            fs = next(s for s in self.sources if s.name == self.val_policy.sources[0])
+            data_dict['val'] = fs.path if fs.curated is not None else fs.val
+
+    @property
+    def fitness_sources(self):
+        """The sources whose val sets decide fitness: val_policy's, else the target."""
+        if self.val_policy is None:
+            return [self.target]
+        return [next(s for s in self.sources if s.name == n) for n in self.val_policy.sources]
 
     @property
     def target(self):

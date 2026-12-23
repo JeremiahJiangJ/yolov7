@@ -37,7 +37,8 @@ from utils.general import labels_to_class_weights, increment_path, labels_to_ima
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr
 from utils.google_utils import attempt_download
-from utils.metrics import area_fitness, area_bins, class_frames, DEFAULT_FITNESS_WEIGHTS
+from utils.metrics import area_fitness, area_bins, class_frames, combine_fitness, pooled_metrics, \
+    DEFAULT_FITNESS_WEIGHTS
 from utils.loss import ComputeLoss, ComputeLossOTA
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
 from utils.transfer import class_map, head_prefix, transfer_head
@@ -46,6 +47,36 @@ from utils.torch_utils import ModelEMA, select_device, intersect_dicts, torch_di
 from utils.wandb_logging.wandb_utils import WandbLogger, check_wandb_resume
 
 logger = logging.getLogger(__name__)
+
+
+def policy_validation(policy, fit_val, nc, opt, test_kwargs):
+    """Validate the val_policy sources (fit_val: [(name, loader)]) and combine them into one fitness.
+    Returns (results: P, R, mAP@.5, mAP@.5:.95 and the 3 val losses, maps per class, area_results, fitness,
+    per-source [(name, results, fitness)], normalised weights). results / maps: the weighted mean over the sources
+    (min: the plain mean), or pooled; fitness: per policy.combine, each source's from its own metrics (and per-area
+    weights) as without a policy."""
+    pooled = policy.combine == 'pooled'
+    stats = [] if pooled else None
+    per = []
+    for name, loader in fit_val:
+        logger.info(colorstr(f'val[{name}]: ') + f'fitness (val_policy combine: {policy.combine})')
+        r, m, _, a = test.test(dataloader=loader, stats_out=stats, **test_kwargs)
+        fi_src = float(np.ravel(area_fitness(r, a, opt.fitness_metric_weights, opt.fitness_area_weights))[0])
+        per.append((name, r, m, fi_src, len(loader), len(loader.dataset)))
+    w = policy.source_weights({x[0]: x[5] for x in per})
+    if pooled:
+        nb = np.array([x[4] for x in per], dtype=float)  # val loss: per batch, as one loader over all of them
+        losses = (np.array([x[1][4:] for x in per]) * nb[:, None]).sum(0) / nb.sum()
+        m4, maps, area = pooled_metrics(stats, nc, opt.area_int, opt.v5_metric)
+        results = (*m4, *losses.tolist())
+        fi = float(np.ravel(area_fitness(results, area, opt.fitness_metric_weights, opt.fitness_area_weights))[0])
+    else:
+        mw = np.array(w if policy.combine != 'min' else [1 / len(per)] * len(per))[:, None]
+        results = tuple((np.array([x[1] for x in per]) * mw).sum(0).tolist())
+        maps = (np.array([x[2] for x in per]) * mw).sum(0)
+        area = []
+        fi = combine_fitness([x[3] for x in per], w, policy.combine)
+    return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
 
 
 def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, hyp, device):
@@ -364,16 +395,32 @@ def train(hyp, opt, device, tb_writer=None):
             f'--rect / --quad batches are not multiples of the teacher stride {distiller.stride}'
 
     # Process 0
-    source_val = []  # [(name, loader)] of non-target sources with a val path: reported, never used for fitness
+    source_val = []  # [(name, loader)] of sources with a val path that do not decide fitness: reported only
+    fit_val, fit_val_policy = [], None  # val_policy: its sources' [(name, loader)], see policy_validation()
     if rank in [-1, 0]:
-        if mixed:  # target validation drives fitness / best.pt
-            testloader = create_val_dataloader(mixed.target, imgsz_test, batch_size * 2, gs, opt, hyp=hyp,
-                                               cache=opt.cache_images and not opt.notest, world_size=opt.world_size,
-                                               workers=opt.workers, prefix=colorstr(f'val[{mixed.target.name}]: '))
+        if mixed:  # the target's val (or val_policy's sources) drives fitness / best.pt
+            fit_names = [src.name for src in mixed.fitness_sources]
+            fit_val = [(src.name, create_val_dataloader(src, imgsz_test, batch_size * 2, gs, opt, hyp=hyp,
+                                                        cache=opt.cache_images and not opt.notest,
+                                                        world_size=opt.world_size, workers=opt.workers,
+                                                        prefix=colorstr(f'val[{src.name}]: ')))
+                       for src in mixed.fitness_sources]
+            testloader = fit_val[0][1]
             source_val = [(src.name, create_val_dataloader(src, imgsz_test, batch_size * 2, gs, opt, hyp=hyp,
                                                            world_size=opt.world_size, workers=opt.workers,
                                                            prefix=colorstr(f'val[{src.name}]: ')))
-                          for src in mixed.sources if not src.target and src.val]
+                          for src in mixed.sources if src.name not in fit_names and src.val]
+            if mixed.val_policy is not None:
+                vp = mixed.val_policy
+                w = vp.source_weights({n: len(ld.dataset) for n, ld in fit_val})
+                logger.info(colorstr('val_policy: ') + f'fitness = {vp.combine} of ' + ', '.join(
+                    f'{n} ({len(ld.dataset)} images' + (f', weight {x:.3g})' if vp.combine in ('mean', 'geomean')
+                                                        else ')') for (n, ld), x in zip(fit_val, w)) +
+                            ('; other val sets reported only: ' + ', '.join(n for n, _ in source_val)
+                             if source_val else ''))
+                fit_val_policy = vp
+            else:
+                fit_val = []
         else:
             testloader = create_dataloader(test_path, imgsz_test, batch_size * 2, gs, opt,  # testloader
                                            hyp=hyp, cache=opt.cache_images and not opt.notest, rect=True, rank=-1,
@@ -385,7 +432,7 @@ def train(hyp, opt, device, tb_writer=None):
 
         # Where every label cache of this run lives (to clean up afterwards)
         caches = [d.cache_file for d in (dataset.datasets if mixed else [dataset])] + \
-                 [testloader.dataset.cache_file] + [loader.dataset.cache_file for _, loader in source_val]
+                 [testloader.dataset.cache_file] + [loader.dataset.cache_file for _, loader in source_val + fit_val]
         logger.info(colorstr('label caches: ') + ', '.join(dict.fromkeys(str(c) for c in caches)))
 
         if not opt.resume:
@@ -620,7 +667,19 @@ def train(hyp, opt, device, tb_writer=None):
                 # the epoch's weights on disk before validating: a crash there (e.g. the OOM killer, which no
                 # exception handler sees) loses no training. Rewritten with the validation result below.
                 torch.save(make_ckpt(), last)
-            if not opt.notest or final_epoch:  # Calculate mAP
+            policy_rows = []  # val_policy: [(source, results, fitness)]
+            if (not opt.notest or final_epoch) and fit_val_policy is not None:  # fitness from several val sets
+                wandb_logger.current_epoch = epoch + 1
+                results, maps, area_results, fi_policy, policy_rows, policy_w = policy_validation(
+                    fit_val_policy, fit_val, nc, opt,
+                    dict(data=data_dict, batch_size=batch_size * 2, imgsz=imgsz_test, model=ema.ema,
+                         single_cls=opt.single_cls, save_dir=save_dir, verbose=nc < 50 and final_epoch, plots=False,
+                         compute_loss=compute_loss, v5_metric=opt.v5_metric, area_int=opt.area_int,
+                         class_frames=train_class_frames))
+                logger.info(colorstr('val_policy: ') + f'fitness {fi_policy:.4g} ({fit_val_policy.combine} of ' +
+                            ', '.join(f'{n} {f:.4g}' for n, _, f in policy_rows) +
+                            (f'; worst {min(policy_rows, key=lambda x: x[2])[0]})' if len(policy_rows) > 1 else ')'))
+            elif not opt.notest or final_epoch:  # Calculate mAP
                 wandb_logger.current_epoch = epoch + 1
                 results, maps, times, area_results = test.test(data_dict,
                                                  batch_size=batch_size * 2,
@@ -637,18 +696,29 @@ def train(hyp, opt, device, tb_writer=None):
                                                  v5_metric=opt.v5_metric,
                                                  area_int=opt.area_int,
                                                  class_frames=train_class_frames)
+            if not opt.notest or final_epoch:
                 # Other sources' val sets (opt-in): forgetting / retention monitoring, not used for fitness
+                rows = [(n, r[:4], f'{f:.4g}') for n, r, f in policy_rows]  # val_policy sources: fitness each
                 for name, loader in source_val:
                     logger.info(colorstr(f'val[{name}]: ') + 'not used for fitness')
                     r_src = test.test(data_dict, batch_size=batch_size * 2, imgsz=imgsz_test, model=ema.ema,
                                       single_cls=opt.single_cls, dataloader=loader, save_dir=save_dir, verbose=False,
                                       plots=False, v5_metric=opt.v5_metric)[0]
+                    rows.append((name, r_src[:4], '-'))
+                if policy_rows:  # the combined row: what results.txt and best.pt use
+                    rows.append((f'[{fit_val_policy.combine}]', results[:4], f'{fi_policy:.4g}'))
+                if rows:
                     with open(save_dir / 'source_results.txt', 'a') as f:
                         if f.tell() == 0:
-                            f.write(('%10s' * 2 + '%12s' * 4 + '\n') % ('epoch', 'source', 'P', 'R', 'mAP@.5',
-                                                                        'mAP@.5:.95'))
-                        f.write(('%10s' * 2 + '%12.4g' * 4 + '\n') % (f'{epoch}/{epochs - 1}', name, *r_src[:4]))
-                    for x, tag in zip(r_src[:4], ('precision', 'recall', 'mAP_0.5', 'mAP_0.5:0.95')):
+                            f.write(('%10s' * 2 + '%12s' * 5 + '\n') % ('epoch', 'source', 'P', 'R', 'mAP@.5',
+                                                                        'mAP@.5:.95', 'fitness'))
+                        for name, r4, fit in rows:
+                            f.write(('%10s' * 2 + '%12.4g' * 4 + '%12s\n') % (f'{epoch}/{epochs - 1}', name, *r4, fit))
+                for name, r4, fit in rows:
+                    if name.startswith('['):
+                        continue
+                    for x, tag in zip(list(r4) + ([float(fit)] if fit != '-' else []),
+                                      ('precision', 'recall', 'mAP_0.5', 'mAP_0.5:0.95', 'fitness')):
                         if tb_writer:
                             tb_writer.add_scalar(f'metrics_source/{name}/{tag}', x, epoch)
                         if wandb_logger.wandb:
@@ -689,7 +759,8 @@ def train(hyp, opt, device, tb_writer=None):
 
             # Update best mAP
             # weighted combination of [P, R, mAP@.5, mAP@.5-.95], per area bin if --fitness-area-weights
-            fi = area_fitness(results, area_results, opt.fitness_metric_weights, opt.fitness_area_weights)
+            fi = fi_policy if policy_rows else \
+                area_fitness(results, area_results, opt.fitness_metric_weights, opt.fitness_area_weights)
             if fi > best_fitness:
                 best_fitness = fi
                 best_epoch = epoch

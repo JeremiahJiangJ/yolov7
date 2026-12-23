@@ -47,6 +47,7 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | Reproducible experiments | `--seed 42` | [2](#2-reproducible-training) |
 | Metrics per object size | `--area-int 64 256 1024` | [6](#6-evaluation-and-fitness) |
 | Select `best.pt` on mAP@.5 | `--fitness-metric-weights 0 0 1 0` | [6](#6-evaluation-and-fitness) |
+| Select `best.pt` on several sensors' val sets (mean, geomean, min or pooled) | `val_policy:` in the data yaml | [8](#per-epoch-validation) |
 | Keep small objects at their pixel size | `resize: native` in the data yaml, `scale_min` / `scale_max` in the hyp | [9](#9-native-scale-loading-and-augmentation) |
 | Weights for a generalist / fine-tuning mix | `tools/propose_weights.py --purpose ...` | [8](#proposing-weights-toolspropose_weightspy) |
 | Rare classes | `tools/class_audit.py`, then `repeat_factor_threshold:` in the data yaml, `--freq-groups` to evaluate | [10](#10-repeat-factor-sampling), [14](#14-tools-scripts-and-example-configs) |
@@ -348,8 +349,8 @@ Per-source keys (most can also be set at the top level as the default for every 
 | `name` | `source<i>` | used in logs, `weight_schedule`, `epoch_size`, `test.py --source` |
 | `path` | required | training images: a dir or list file, or a list of them, pooled into one source as stock YOLOv7 pools `train: [a, b]` |
 | `weight` | required for `weighted` | relative training share (normalised, any scale): 60 / 40 = 60% / 40% of the samples. 0: never sampled, but its `val` is still validated every epoch (e.g. your cameras, reported while pretraining on other data) |
-| `target` | `false` | exactly one source: its `val` drives fitness / `best.pt` / `--patience`; autoanchor uses it |
-| `val` | none | target: required (or a top-level `val:`). Other sources: opt-in validation, reported only. A list is pooled too |
+| `target` | `false` | exactly one source: its `val` drives fitness / `best.pt` / `--patience` (unless a top-level `val_policy:` picks the fitness sources, [below](#per-epoch-validation)); autoanchor uses it |
+| `val` | none | target: required (or a top-level `val:`), unless `val_policy:` is set. Other sources: opt-in validation, reported only (or fitness, if listed in `val_policy:`). A list is pooled too |
 | `test` | none | final test set: after training, `best.pt` (else `last.pt`) is tested once on it and the result written to `final_test.txt` in the run folder ([below](#final-test-test)). A path (or list), or for a curated source a spec like its `val` |
 | `resize` | top-level `resize`, else `fit` | `fit`: long side resized to `--img-size` (stock YOLOv7). `native`: never resized, objects keep their pixel size, `--img-size` is the training crop size. Number: fixed scale factor, for sources whose objects are at a different pixel scale (section 9) |
 | `fg_crop_prob` | top-level, else 0.5 | `native` / factor only: chance a mosaic tile or crop is placed around an object (else at random) |
@@ -471,8 +472,8 @@ part of its id, `<dataset>/<relative image path>#<tile id>`, as `--image`).
   a weight of 50% means 50% of the samples (training pixels and compute) come entirely from that source. It does
   **not** mean 50% of the frames or objects: those also depend on frame size (fill mosaic, section 9) and object
   density. The data plan and the per-epoch data log show all three shares.
-- **Validation and fitness** use the target's val set; other sources' val sets are optional and only reported.
-  Autoanchor uses the target.
+- **Validation and fitness** use the target's val set, or the sources a top-level `val_policy:` lists; other
+  sources' val sets are optional and only reported. Autoanchor uses the target.
 - **Reproducibility.** With `--seed`, the data of every epoch (order and augmentations) depends only on the seed,
   config and epoch: not on `--workers`, resume or loader rebuilds (`--close-mosaic`). A source's stream is the same
   whatever the other sources' weights are, so two weightings are compared on the same random draws. (Resumed runs
@@ -638,6 +639,38 @@ A curated `test:` takes the same keys as its `val:` (`split` defaults to `test`;
 `best.pt` and all fitness options (`--fitness-metric-weights`, `--area-int`, `--fitness-area-weights`) use the target
 source's val set. Non-target sources with a `val` are validated every epoch at their own scale and logged to
 `source_results.txt` and TensorBoard (`metrics_source/<name>/...`), to watch for forgetting.
+
+**`val_policy:` (fitness from several sources' val sets).** For a generalist (one model for several sensors),
+fitness from one pooled val set is led by the largest val set. A top-level `val_policy:` instead takes each listed
+source's val set on its own and combines their fitness:
+
+```yaml
+val_policy:
+  sources: [camA, camB]       # each needs its own val:; other sources with a val: are reported only
+  combine: mean               # mean (default) | geomean | min | pooled
+  weights: {camA: 0.5, camB: 0.5}   # mean / geomean only; default equal; or `weights: count` (by val images)
+```
+
+| `combine` | Fitness | When |
+|---|---|---|
+| `mean` | weighted mean of each source's fitness | every sensor counts as much as its weight, whatever its val set's size |
+| `geomean` | weighted geometric mean | also rewards balance: a point lost on a weak sensor costs more than one gained on a strong one (a source at 0 makes it ~0) |
+| `min` | the worst source's fitness | worst-case selection; noisy with small val sets (each epoch's minimum jumps between sources) |
+| `pooled` | one fitness over all the sources' detections together | as one val set made of all of them (the largest leads), and confidences are compared across sensors: what matters if one threshold is shared by all |
+
+- Each source's fitness is computed as without a policy, from its own metrics and per-area results
+  (`--fitness-metric-weights`, `--fitness-area-weights`), then combined. `best.pt`, `--patience` use the combined value.
+- `results.txt` (P, R, mAP and val losses): the weighted mean over the sources (`min`: the plain mean), or the pooled
+  values; with `geomean` / `min` it is therefore not the fitness itself. `source_results.txt` gets a `fitness` column:
+  each policy source's own fitness, `-` for reported-only sources, and a `[<combine>]` row with the combined values and
+  the fitness that `best.pt` uses. The log names the worst source each epoch. TensorBoard:
+  `metrics_source/<name>/fitness`.
+- The target then needs no val of its own (it still drives the training mix, `epoch_size` and autoanchor); it counts
+  for fitness only if listed. Without `val_policy:` nothing changes. With `val_policy:`, PR / confusion-matrix plots
+  are not drawn and `area_results.txt` is written only for `pooled` (per-area results of each source still count for
+  its fitness).
+- Small val sets make a noisy fitness: with equal weights a source with a few hundred images moves `best.pt` as much
+  as one with tens of thousands. Weigh it down rather than let its noise pick the epoch.
 
 `test.py` accepts the same yaml: it tests the target's val set by default, `--source <name>` another source's,
 each at its own `resize` (and in gray with `to_gray: 1`; `--invert` for the other IR polarity, section 12).
@@ -1051,7 +1084,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 
 | File | Checks |
 |---|---|
-| `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling |
+| `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling; `val_policy:` parsing and errors, `combine` (mean / geomean / min), pooled metrics led by the large val set |
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
 | `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
 | `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target; `tools/pretile_curated.py` (dry run, which windows are tiled by how fast each format decodes: JPEG, uncompressed, slow, 16-bit / palette / CMYK; one-channel tiles of grayscale images; resume) and `tile_cache:` (WebP: the same pixels as the original window; JPEG, the default: within a few grey levels; really read from the tile, labels unchanged, a changed window is a miss) |
@@ -1061,7 +1094,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_iou.py` | IoU helpers without `.prod()`: identical values to the `.prod(2)` versions; no `.prod(` left in the torch loss / metric code |
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; no NaN from saturated scores; no targets on CPU; non-square images; no autograd graph |
 | `tests/test_models.py` | yolov7-tiny and the P2 config: strides, loss weights, both losses, output shapes, pretrained weight transfer; NWD values and the box-loss blend; NWD assignment (stock unchanged, more positives for small objects); Wise-IoU v3 (value, focusing, running mean in training only); slide loss weights; new losses off by default; training steps with all of them |
-| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map`; a run killed during its final validation keeps the final epoch's weights and `--resume` finishes it |
+| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map`; a run killed during its final validation keeps the final epoch's weights and `--resume` finishes it; `val_policy:` (`geomean` with weights, `pooled`) with a target without a val: per-source and combined fitness in `source_results.txt` |
 
 **Earlier manual checks**, all on CPU with synthetic data (generated frames with known objects; real camera data and
 GPUs were not available):

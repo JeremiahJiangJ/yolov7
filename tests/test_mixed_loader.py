@@ -251,3 +251,58 @@ def test_jpeg_compression_only_in_training_and_only_where_set(sources, hyp):
     assert b.shape == a.shape and b.dtype == np.uint8 and not np.array_equal(a, b)
     assert np.array_equal(b, jpeg_compress(a, 10))  # quality 10, exactly the re-encoded frame
     assert np.abs(jpeg_compress(a, 95).astype(int) - a).mean() < np.abs(b.astype(int) - a).mean()
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# val_policy: which sources' val sets decide fitness, and how
+# ----------------------------------------------------------------------------------------------------------------------
+def policy_cfg(policy, target_val=None):
+    d = {'nc': 1, 'names': ['o'], 'val_policy': policy,
+         'train_sources': [{'name': 'T', 'path': 't', 'target': True, 'weight': 10,
+                            **({'val': target_val} if target_val else {})},
+                           {'name': 'A', 'path': 'a', 'val': 'a', 'weight': 50},
+                           {'name': 'B', 'path': 'b', 'val': 'b', 'weight': 40},
+                           {'name': 'C', 'path': 'c', 'weight': 0}]}
+    return MixedConfig(d)
+
+
+def test_val_policy_parsing():
+    c = policy_cfg({'sources': ['A', 'B']})  # the target needs no val of its own
+    assert [s.name for s in c.fitness_sources] == ['A', 'B'] and c.val_policy.combine == 'mean'
+    assert c.val_policy.source_weights() == [0.5, 0.5]
+    c = policy_cfg({'sources': ['A', 'B'], 'combine': 'geomean', 'weights': {'A': 3, 'B': 1}})
+    assert c.val_policy.source_weights() == [0.75, 0.25]
+    c = policy_cfg({'sources': ['A', 'B'], 'weights': 'count'})
+    assert c.val_policy.source_weights({'A': 18490, 'B': 2167}) == pytest.approx([18490 / 20657, 2167 / 20657])
+    assert [s.name for s in cfg().fitness_sources] == ['A']  # no val_policy: the target
+    for bad, msg in (({'sources': ['A', 'X']}, 'no train_source named'), ({'sources': ['A', 'C']}, 'no val set'),
+                     ({'sources': ['A'], 'combine': 'median'}, 'combine must be'),
+                     ({'sources': ['A', 'B'], 'combine': 'min', 'weights': {'A': 1, 'B': 1}}, 'weights apply'),
+                     ({'sources': ['A', 'B'], 'weights': {'A': 1}}, 'exactly the sources'),
+                     ({'sources': []}, 'non-empty'), ({'sources': ['A'], 'what': 1}, 'unknown keys')):
+        with pytest.raises(AssertionError, match=msg):
+            policy_cfg(bad)
+    with pytest.raises(AssertionError, match='needs a val path'):  # no val_policy: the target needs a val
+        MixedConfig({'nc': 1, 'names': ['o'], 'train_sources': [{'name': 'T', 'path': 't', 'target': True,
+                                                                 'weight': 1}]})
+
+
+def test_combine_fitness_and_pooled_metrics():
+    from utils.metrics import combine_fitness, pooled_metrics
+    assert combine_fitness([0.6, 0.2], [0.5, 0.5]) == pytest.approx(0.4)
+    assert combine_fitness([0.6, 0.2], [0.5, 0.5], 'geomean') == pytest.approx((0.6 * 0.2) ** 0.5)
+    assert combine_fitness([0.6, 0.2], [0.9, 0.1], 'min') == pytest.approx(0.2)
+    assert combine_fitness([0.6, 0.2], [0.75, 0.25]) == pytest.approx(0.5)
+    # a big, easy val set and a small, hard one: pooled follows the big one, the mean weighs both equally
+    rng = np.random.default_rng(0)
+
+    def stats(n, hit):  # n targets of class 0, n predictions of which a share `hit` is correct
+        tp = np.repeat((rng.random(n) < hit)[:, None], 10, 1)
+        return [tp, rng.random(n), np.zeros(n), np.zeros(n)]
+    big, small = stats(2000, 0.9), stats(100, 0.3)
+    m_big, maps, _ = pooled_metrics([big], 1)
+    m_small = pooled_metrics([small], 1)[0]
+    m_pool = pooled_metrics([big, small], 1)[0]
+    assert m_small[2] < m_pool[2] < m_big[2] and m_pool[2] - m_small[2] > 2 * (m_big[2] - m_pool[2])
+    assert maps[0] == pytest.approx(m_big[3])
+    assert pooled_metrics([], 1)[0] == (0.0, 0.0, 0.0, 0.0)

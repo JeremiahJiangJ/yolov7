@@ -46,11 +46,18 @@ label_folder: labels    # /dir/images/x.jpg -> /dir/<label_folder>/x.txt
 # profile_steps: [blur, noise, jpeg] # also: tone, stripes
 # profile_jitter: [0.75, 1.25]       # random strength factor per sample
 
+# Fitness (best.pt, --patience) from several sources' val sets instead of the target's (README section 8, val_policy):
+# val_policy:
+#   sources: [camA, camB]        # each needs its own val:; the other sources' val sets are reported only
+#   combine: mean                # mean (default) | geomean | min | pooled
+#   weights: {camA: 0.5, camB: 0.5}   # mean / geomean only; default equal; or `weights: count` (by val images)
+
 # --- Sources -----------------------------------------------------------------------------------------------------------
 # weight: training share (relative, normalised): 30 / 40 / 30 = 30% / 40% / 30% of the training samples.
 # weight 0: never sampled, but a source with a val is still validated every epoch (reported only).
 train_sources:
-  # Target: exactly one. Its val set drives best.pt / --patience / fitness; autoanchor uses its objects.
+  # Target: exactly one. Its val set drives best.pt / --patience / fitness (unless val_policy: is set; then the target
+  # needs no val); autoanchor uses its objects.
   # path / val can be lists: the folders are pooled into one source, as stock YOLOv7 pools train: [a, b]
   # (e.g. two target-camera datasets: path: [/data/camC_site1/images/train, /data/camC_site2/images/train]).
   - name: camC
