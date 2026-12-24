@@ -58,6 +58,16 @@ def test_train_mixed_then_test(data):
     assert len((run / 'results.txt').read_text().splitlines()) == 3
     assert (run / 'data_plan.txt').exists() and 'source_results.txt' in {p.name for p in run.iterdir()}
     assert 'Closing mosaic' in log and 'mixed sources from epoch' in log
+    # bookkeeping: the data yaml as used, per-epoch timings, the session summary
+    saved = (run / 'data.yaml').read_text()
+    assert saved.startswith(f'# copy of {paths["mixed"].resolve()}') and saved.split('\n', 1)[1] == \
+        paths['mixed'].read_text()
+    times = (run / 'epoch_times.txt').read_text().splitlines()
+    assert times[0].split() == ['epoch', 'train_min', 'val_min', 'save_min', 'total_min', 'cum_h'] and len(times) == 4
+    info = yaml.safe_load((run / 'run_info.yaml').read_text())
+    sess = info['sessions'][-1]
+    assert sess['status'] == 'finished' and sess['epochs_done'] == 3 and sess['epochs'] == '0-2' and sess['end']
+    assert sess['wall_hours'] >= sess['hours'] > 0 and info['total_hours'] == sess['hours']
     r = subprocess.run([sys.executable, 'test.py', '--weights', str(w / 'last.pt'), '--data', str(paths['mixed']),
                         '--img-size', '160', '--batch-size', '4', '--device', 'cpu', '--task', 'val',
                         '--project', str(root / 'runs'), '--name', 'test', '--exist-ok'],
@@ -170,3 +180,13 @@ def test_weights_saved_before_validation_survive_a_crash(data):
     r = subprocess.run([sys.executable, 'train.py', '--resume', str(run / 'weights' / 'last.pt')],
                        capture_output=True, text=True, cwd=ROOT, timeout=600)
     assert r.returncode == 0 and 'this run already finished' in r.stdout + r.stderr, r.stdout[-2000:] + r.stderr[-2000:]
+
+
+def test_patience_early_stop_finishes_the_run(data):
+    """--patience stops early and the run still ends normally (best.pt / last.pt stripped, run_info.yaml says so)."""
+    root, paths = data
+    run, log = train(root, paths['plain'], 'patience', '--patience', '1', epochs=4)
+    assert 'Early stopping at epoch' in log
+    info = yaml.safe_load((run / 'run_info.yaml').read_text())
+    assert info['sessions'][-1]['status'] == 'early-stopped' and info['sessions'][-1]['epochs_done'] < 4
+    assert (run / 'data.yaml').exists() and (run / 'weights' / 'last.pt').exists()

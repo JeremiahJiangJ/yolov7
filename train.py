@@ -38,6 +38,7 @@ from utils.general import labels_to_class_weights, increment_path, labels_to_ima
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
     check_requirements, print_mutation, set_logging, one_cycle, colorstr
 from utils.google_utils import attempt_download
+from utils.run_log import RunTimer, save_data_yaml
 from utils.metrics import area_fitness, area_bins, class_frames, combine_fitness, pooled_metrics, \
     DEFAULT_FITNESS_WEIGHTS, FitnessSmoother
 from utils.loss import ComputeLoss, ComputeLossOTA
@@ -119,6 +120,7 @@ def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, 
 
 
 def train(hyp, opt, device, tb_writer=None):
+    t_session = time.time()
     logger.info(colorstr('hyperparameters: ') + ', '.join(f'{k}={v}' for k, v in hyp.items()))
     save_dir, epochs, batch_size, total_batch_size, weights, rank, freeze = \
         Path(opt.save_dir), opt.epochs, opt.batch_size, opt.total_batch_size, opt.weights, opt.global_rank, opt.freeze
@@ -135,6 +137,10 @@ def train(hyp, opt, device, tb_writer=None):
         yaml.dump(hyp, f, sort_keys=False)
     with open(save_dir / 'opt.yaml', 'w') as f:
         yaml.dump(vars(opt), f, sort_keys=False)
+    if rank in [-1, 0]:  # the data yaml as used (paths, sources, weights) for bookkeeping
+        changed = save_data_yaml(opt.data, save_dir, resume=bool(opt.resume))
+        if changed:
+            logger.warning(f'{opt.data} differs from the data.yaml this run started with: saved as {changed}')
 
     # Configure
     plots = not opt.evolve  # create plots
@@ -483,6 +489,9 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Start training
     t0 = time.time()
+    stopped_early = False
+    run_timer = RunTimer(save_dir, opt, torch.cuda.get_device_name(device) if device.type == 'cuda' else device.type,
+                         start_epoch, epochs) if rank in [-1, 0] else None
     nw = max(round(hyp['warmup_epochs'] * nb), 1000)  # number of warmup iterations, max(3 epochs, 1k iterations)
     # nw = min(nw, (epochs - start_epoch) / 2 * nb)  # limit warmup to < 1/2 of training
     maps = np.zeros(nc)  # mAP per class
@@ -531,6 +540,7 @@ def train(hyp, opt, device, tb_writer=None):
         logger.warning(f'every epoch is already trained ({weights} was saved before its final validation, which did '
                        f'not finish): nothing to train; test it with test.py --weights {last}')
     for epoch in range(start_epoch, epochs):  # epoch ------------------------------------------------------------------
+        t_epoch = time.time()
         model.train()
 
         # Unfreeze frozen layers (optional)
@@ -678,6 +688,7 @@ def train(hyp, opt, device, tb_writer=None):
         scheduler.step()
 
         # DDP process 0 or single-GPU
+        t_val = time.time()
         if rank in [-1, 0]:
             # mAP
             ema.update_attr(model, include=['yaml', 'nc', 'hyp', 'gr', 'names', 'stride', 'class_weights'])
@@ -757,6 +768,7 @@ def train(hyp, opt, device, tb_writer=None):
                         if wandb_logger.wandb:
                             wandb_logger.log({f'metrics_source/{name}/{tag}': x})
 
+            t_val_end = time.time()  # validation (all val sets) done; the checkpoint saves follow
             # Write
             with open(results_file, 'a') as f:
                 f.write(s + '%10.4g' * 7 % results + '\n')  # append metrics, val_loss
@@ -864,6 +876,7 @@ def train(hyp, opt, device, tb_writer=None):
                         wandb_logger.log_model(
                             last.parent, opt, epoch, fi, best_model=new_best)
                 del ckpt
+            run_timer.epoch(epoch, t_val - t_epoch, t_val_end - t_val, time.time() - t_val_end)
 
         # Early stopping (optional), only rank 0 knows the fitness
         if opt.patience and not opt.notest:
@@ -873,9 +886,10 @@ def train(hyp, opt, device, tb_writer=None):
                 dist.broadcast(stop_t, 0)
                 stop = int(stop_t.item())
             if stop:
-                best = f'best epoch {best_epoch}' if best_epoch >= start_epoch else 'no improvement this run'
+                best_msg = f'best epoch {best_epoch}' if best_epoch >= start_epoch else 'no improvement this run'
                 logger.info(f'Early stopping at epoch {epoch}: no fitness improvement for {opt.patience} epochs, '
-                            f'{best}')
+                            f'{best_msg}')
+                stopped_early = True
                 break
 
         # end epoch ----------------------------------------------------------------------------------------------------
@@ -929,6 +943,9 @@ def train(hyp, opt, device, tb_writer=None):
                                             name='run_' + wandb_logger.wandb_run.id + '_model',
                                             aliases=['last', 'best', 'stripped'])
         wandb_logger.finish_run()
+        run_timer.end('early-stopped' if stopped_early else 'finished', wall_s=time.time() - t_session)
+        logger.info(f'Run bookkeeping: {save_dir / "data.yaml"}, {save_dir / "epoch_times.txt"}, '
+                    f'{save_dir / "run_info.yaml"}')
     else:
         dist.destroy_process_group()
     torch.cuda.empty_cache()
