@@ -5,6 +5,7 @@ import os
 import sys
 import random
 import re
+import shutil
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -38,7 +39,7 @@ from utils.general import labels_to_class_weights, increment_path, labels_to_ima
     check_requirements, print_mutation, set_logging, one_cycle, colorstr
 from utils.google_utils import attempt_download
 from utils.metrics import area_fitness, area_bins, class_frames, combine_fitness, pooled_metrics, \
-    DEFAULT_FITNESS_WEIGHTS
+    DEFAULT_FITNESS_WEIGHTS, FitnessSmoother
 from utils.loss import ComputeLoss, ComputeLossOTA
 from utils.plots import plot_images, plot_labels, plot_results, plot_evolution
 from utils.transfer import class_map, head_prefix, transfer_head
@@ -309,11 +310,13 @@ def train(hyp, opt, device, tb_writer=None):
     # Resume
     start_epoch, best_fitness = 0, 0.0
     ckpt_data_signature = None
+    smooth_state = None  # FitnessSmoother state of a resumed run
     if pretrained:
         # Optimizer
         if ckpt['optimizer'] is not None:
             optimizer.load_state_dict(ckpt['optimizer'])
             best_fitness = ckpt['best_fitness']
+            smooth_state = ckpt.get('fitness_smooth') if opt.resume else None
 
         # EMA
         if ema and ckpt.get('ema'):
@@ -478,6 +481,27 @@ def train(hyp, opt, device, tb_writer=None):
     results = (0, 0, 0, 0, 0, 0, 0)  # P, R, mAP@.5, mAP@.5-.95, val_loss(box, obj, cls)
     area_results = []  # per object-area metrics, see --area-int
     best_epoch = start_epoch - 1  # last epoch fitness improved, see --patience (restarts counting on --resume)
+    # Fitness smoothing (--fitness-smooth / val_policy smooth:): best.pt from the best window of k validated epochs
+    k_smooth = opt.fitness_smooth or (mixed.val_policy.smooth if mixed and mixed.val_policy else 0)
+    if opt.fitness_smooth and mixed and mixed.val_policy and mixed.val_policy.smooth:
+        assert opt.fitness_smooth == mixed.val_policy.smooth, \
+            f'--fitness-smooth {opt.fitness_smooth} and val_policy smooth: {mixed.val_policy.smooth} differ: set one'
+    smoother = None
+    if k_smooth and rank in [-1, 0]:
+        if opt.evolve or opt.nosave:
+            logger.warning(f'fitness smoothing is off with {"--evolve" if opt.evolve else "--nosave"} '
+                           f'(it needs every epoch\'s checkpoint): best.pt is the best single epoch')
+        else:
+            if opt.resume and smooth_state is None:
+                logger.warning('fitness smoothing: the resumed checkpoint has no window history, windows start afresh')
+            smoother = FitnessSmoother(k_smooth, smooth_state)
+            if opt.close_mosaic and 0 < opt.close_mosaic < k_smooth:
+                logger.warning(f'fitness smoothing: --close-mosaic {opt.close_mosaic} is shorter than the window '
+                               f'({k_smooth}): its epochs count as one shorter, noisier window at the end')
+            logger.info(colorstr('fitness smoothing: ') + f'best.pt = the best epoch of the best window of {k_smooth} '
+                        f'validated epochs (by mean fitness' + (', not spanning the --close-mosaic switch)'
+                                                                 if opt.close_mosaic else ')'))
+    recent = wdir / 'recent'  # fitness smoothing: the last k epochs' checkpoints (best.pt candidates)
     scheduler.last_epoch = start_epoch - 1  # do not move
     scaler = amp.GradScaler(enabled=cuda)
     compute_loss_ota = ComputeLossOTA(model)  # init loss class
@@ -661,6 +685,7 @@ def train(hyp, opt, device, tb_writer=None):
                         'updates': ema.updates,
                         'optimizer': optimizer.state_dict(),
                         'data_signature': data_signature,
+                        'fitness_smooth': smoother.state() if smoother is not None else None,
                         'wandb_id': wandb_logger.wandb_run.id if wandb_logger.wandb else None}
 
             if save_epoch and (not opt.notest or final_epoch):
@@ -761,10 +786,40 @@ def train(hyp, opt, device, tb_writer=None):
             # weighted combination of [P, R, mAP@.5, mAP@.5-.95], per area bin if --fitness-area-weights
             fi = fi_policy if policy_rows else \
                 area_fitness(results, area_results, opt.fitness_metric_weights, opt.fitness_area_weights)
-            if fi > best_fitness:
-                best_fitness = fi
-                best_epoch = epoch
-            wandb_logger.end_epoch(best_result=best_fitness == fi)
+            validated = not opt.notest or final_epoch
+            pick = None  # fitness smoothing: the epoch to copy to best.pt now
+            if smoother is None:  # as upstream: best.pt on a new best and on ties with it (e.g. fitness still 0)
+                if fi > best_fitness:
+                    best_fitness = fi
+                    best_epoch = epoch
+                new_best = bool(np.all(best_fitness == fi))
+            elif validated:
+                seg = int(bool(opt.close_mosaic) and epoch >= epochs - opt.close_mosaic)
+                w = smoother.update(epoch, float(np.ravel(fi)[0]), seg, final=final_epoch)
+                new_best = bool(w and w['improved'])
+                if new_best:
+                    best_fitness, best_epoch, pick = w['mean'], epoch, w['pick']
+                elif final_epoch:
+                    pick = smoother.fallback()
+                    if pick is not None:
+                        logger.info(f'fitness smoothing: fewer than {smoother.k} validated epochs, best.pt is the best '
+                                    f'single epoch ({pick})')
+                if w:
+                    b = smoother.best
+                    logger.info(colorstr('fitness window: ') + f'epochs {w["window"][0]}-{w["window"][1]} mean '
+                                f'{w["mean"]:.4g}' + (f', new best: best.pt = epoch {w["pick"]} (its fitness '
+                                                      f'{w["pick_fitness"]:.4g})' if new_best else
+                                                      f'; best: epochs {b["window"][0]}-{b["window"][1]} mean '
+                                                      f'{b["mean"]:.4g}, best.pt = epoch {b["pick"]}'))
+                    with open(save_dir / 'fitness_smooth.txt', 'a') as f:
+                        if f.tell() == 0:
+                            f.write(('%10s' * 2 + '%12s' * 3 + '\n') % ('epoch', 'window', 'mean', 'best.pt', 'fitness'))
+                        f.write(('%10s' * 2 + '%12.4g%12s%12.4g\n') % (
+                            epoch, f'{w["window"][0]}-{w["window"][1]}', w['mean'], smoother.best['pick'],
+                            smoother.best['pick_fitness']))
+            else:
+                new_best = False
+            wandb_logger.end_epoch(best_result=new_best)
 
             # Save model
             if save_epoch:  # if save
@@ -772,10 +827,22 @@ def train(hyp, opt, device, tb_writer=None):
 
                 # Save last, best and delete
                 torch.save(ckpt, last)
-                if best_fitness == fi:
-                    torch.save(ckpt, best)
-                if (best_fitness == fi) and (epoch >= 200):
-                    torch.save(ckpt, wdir / 'best_{:03d}.pt'.format(epoch))
+                if smoother is None:
+                    if new_best:
+                        torch.save(ckpt, best)
+                    if new_best and (epoch >= 200):
+                        torch.save(ckpt, wdir / 'best_{:03d}.pt'.format(epoch))
+                elif validated:  # keep this epoch's checkpoint while a window may still pick it
+                    recent.mkdir(exist_ok=True)
+                    shutil.copy2(last, recent / f'epoch_{epoch:03d}.pt')
+                    if pick is not None:
+                        shutil.copy2(recent / f'epoch_{pick:03d}.pt', best)
+                        if pick >= 200:
+                            shutil.copy2(recent / f'epoch_{pick:03d}.pt', wdir / 'best_{:03d}.pt'.format(pick))
+                    keep = smoother.keep()
+                    for f in recent.glob('epoch_*.pt'):
+                        if int(f.stem.split('_')[1]) not in keep:
+                            f.unlink()
                 if epoch == 0:
                     torch.save(ckpt, wdir / 'epoch_{:03d}.pt'.format(epoch))
                 elif ((epoch+1) % 25) == 0:
@@ -787,7 +854,7 @@ def train(hyp, opt, device, tb_writer=None):
                 if wandb_logger.wandb:
                     if ((epoch + 1) % opt.save_period == 0 and not final_epoch) and opt.save_period != -1:
                         wandb_logger.log_model(
-                            last.parent, opt, epoch, fi, best_model=best_fitness == fi)
+                            last.parent, opt, epoch, fi, best_model=new_best)
                 del ckpt
 
         # Early stopping (optional), only rank 0 knows the fitness
@@ -831,6 +898,13 @@ def train(hyp, opt, device, tb_writer=None):
                                           is_coco=is_coco,
                                           v5_metric=opt.v5_metric)
 
+        if smoother is not None:
+            shutil.rmtree(recent, ignore_errors=True)
+            if smoother.best is not None:
+                b = smoother.best
+                logger.info(colorstr('fitness smoothing: ') + f'best.pt = epoch {b["pick"]} (fitness '
+                            f'{b["pick_fitness"]:.4g}), from epochs {b["window"][0]}-{b["window"][1]} (mean '
+                            f'{b["mean"]:.4g}: the less optimistic estimate)')
         # Strip optimizers
         final = best if best.exists() else last  # final model
         for f in last, best:
@@ -921,6 +995,10 @@ if __name__ == '__main__':
     parser.add_argument('--area-int', nargs='+', type=float, default=None,
                         help='object area cut points in px^2 of the original image for per-area val metrics, '
                              'i.e. 300 650 1250 -> <300, 300<=A<650, 650<=A<1250, >=1250')
+    parser.add_argument('--fitness-smooth', type=int, default=0,
+                        help='best.pt from the best window of N consecutive validated epochs (highest mean fitness), '
+                             'its epoch with the highest fitness: a single lucky epoch cannot win (0: off). Windows '
+                             'never span the --close-mosaic switch. Also val_policy: smooth: N in the data yaml')
     parser.add_argument('--fitness-metric-weights', nargs=4, type=float, default=DEFAULT_FITNESS_WEIGHTS,
                         help='fitness (best.pt, --evolve) weights for [P, R, mAP@.5, mAP@.5:.95], i.e. 0 0 1 0')
     parser.add_argument('--fitness-area-weights', nargs='+', type=float, default=None,

@@ -48,6 +48,7 @@ python train.py --weights yolov7-tiny.pt --cfg cfg/training/yolov7-tiny.yaml --d
 | Metrics per object size | `--area-int 64 256 1024` | [6](#6-evaluation-and-fitness) |
 | Select `best.pt` on mAP@.5 | `--fitness-metric-weights 0 0 1 0` | [6](#6-evaluation-and-fitness) |
 | Select `best.pt` on several sensors' val sets (mean, geomean, min or pooled) | `val_policy:` in the data yaml | [8](#per-epoch-validation) |
+| `best.pt` from the best stretch of epochs, not a lucky single one | `--fitness-smooth 5` or `val_policy: smooth: 5` | [6](#fitness-smoothing---fitness-smooth-n-or-smooth-n-under-val_policy) |
 | Keep small objects at their pixel size | `resize: native` in the data yaml, `scale_min` / `scale_max` in the hyp | [9](#9-native-scale-loading-and-augmentation) |
 | Weights for a generalist / fine-tuning mix | `tools/propose_weights.py --purpose ...` | [8](#proposing-weights-toolspropose_weightspy) |
 | Rare classes | `tools/class_audit.py`, then `repeat_factor_threshold:` in the data yaml, `--freq-groups` to evaluate | [10](#10-repeat-factor-sampling), [14](#14-tools-scripts-and-example-configs) |
@@ -270,6 +271,42 @@ is usually the better criterion.
 
 **Implementation.** `utils/metrics.py: fitness(x, w), area_fitness`; `utils/general.py: print_mutation` takes the
 weights.
+
+### Fitness smoothing: `--fitness-smooth N` (or `smooth: N` under `val_policy:`)
+
+**Purpose.** `best.pt` is normally the epoch with the highest fitness. Each epoch's val score is a noisy measurement,
+so over many epochs the maximum tends to land on a lucky spike (e.g. one source's mAP jumping for one epoch) rather
+than the best model. With smoothing, `best.pt` comes from the **best window of N consecutive validated epochs**
+(highest mean fitness), and within it the epoch with the highest fitness of its own: a single lucky epoch cannot win
+on its own, only one inside a good stretch.
+
+**Usage.** `--fitness-smooth 5` (0: off, the default), or `smooth: 5` under `val_policy:` (setting both to different
+values is an error). 5 suits runs of about 50 epochs; 3 for short ones. Too large a window blurs a real narrow peak.
+
+**What changes.**
+- `best.pt` is decided when a window ends: the window 35-39 is known at epoch 39, and its best epoch (say 37) is copied
+  to `best.pt` then, so up to N-1 epochs late. The last N epochs' checkpoints are kept in `weights/recent/` for this
+  (about 50 MB each for yolov7-tiny), removed at the end of the run; a stopped run keeps them for `--resume`, which
+  also continues the window history (stored in the checkpoint).
+- Only full windows count: no window of the first 1-4 epochs. With fewer validated epochs than N in all (e.g.
+  `--notest`), `best.pt` is the best single epoch, as without smoothing (logged).
+- Windows never span the `--close-mosaic` switch: the close-mosaic epochs are judged on their own, not averaged with
+  the epochs before them. A close-mosaic segment shorter than N counts as one shorter (noisier) window at the end, with
+  a warning; keep `--close-mosaic` at least N.
+- `--patience` counts epochs since the best window's mean last improved. `best_fitness` in the checkpoint is that
+  window mean. Best-fitness values of runs with and without smoothing (or with another N) are not comparable.
+- With `val_policy:` the window averages the combined fitness (the epoch's mean / geomean / min / pooled value).
+- Logged each epoch once a window is full (`fitness window: ...`) and in `fitness_smooth.txt` (epoch, window, its mean,
+  the current `best.pt` epoch and its own fitness); the run ends with `best.pt = epoch E (fitness F), from epochs
+  a-b (mean M)`. M is the less optimistic estimate of that stretch: F is the highest of N noisy values.
+- Off with `--evolve` and `--nosave` (warning). `train_aux.py` does not support it.
+
+**What it does not fix.** Every epoch is scored on the same val images, so whatever is unrepresentative about them is
+shared by all epochs and survives the averaging: a small val set is as reliable as before. Consecutive epochs (EMA
+weights) are correlated, so N epochs average out less noise than N independent measurements. To compare runs or
+seeds, use the test set (`final_test.txt`), not the best fitness.
+
+**Implementation.** `utils/metrics.py: FitnessSmoother`; `train.py` keeps the checkpoints and copies the picked one.
 
 ### Other `test.py` options
 
@@ -649,6 +686,7 @@ val_policy:
   sources: [camA, camB]       # each needs its own val:; other sources with a val: are reported only
   combine: mean               # mean (default) | geomean | min | pooled
   weights: {camA: 0.5, camB: 0.5}   # mean / geomean only; default equal; or `weights: count` (by val images)
+  smooth: 5                   # optional: best.pt from the best window of 5 epochs (section 6, fitness smoothing)
 ```
 
 | `combine` | Fitness | When |
@@ -1084,7 +1122,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 
 | File | Checks |
 |---|---|
-| `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling; `val_policy:` parsing and errors, `combine` (mean / geomean / min), pooled metrics led by the large val set |
+| `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling; `val_policy:` parsing and errors, `combine` (mean / geomean / min), pooled metrics led by the large val set; fitness smoothing windows (a lone spike loses to a good stretch, no window across the `--close-mosaic` switch, the short close-mosaic window, fewer epochs than the window, resume state) |
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
 | `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
 | `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target; `tools/pretile_curated.py` (dry run, which windows are tiled by how fast each format decodes: JPEG, uncompressed, slow, 16-bit / palette / CMYK; one-channel tiles of grayscale images; resume) and `tile_cache:` (WebP: the same pixels as the original window; JPEG, the default: within a few grey levels; really read from the tile, labels unchanged, a changed window is a miss) |
@@ -1094,7 +1132,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_iou.py` | IoU helpers without `.prod()`: identical values to the `.prod(2)` versions; no `.prod(` left in the torch loss / metric code |
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; no NaN from saturated scores; no targets on CPU; non-square images; no autograd graph |
 | `tests/test_models.py` | yolov7-tiny and the P2 config: strides, loss weights, both losses, output shapes, pretrained weight transfer; NWD values and the box-loss blend; NWD assignment (stock unchanged, more positives for small objects); Wise-IoU v3 (value, focusing, running mean in training only); slide loss weights; new losses off by default; training steps with all of them |
-| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map`; a run killed during its final validation keeps the final epoch's weights and `--resume` finishes it; `val_policy:` (`geomean` with weights, `pooled`) with a target without a val: per-source and combined fitness in `source_results.txt` |
+| `tests/test_train_smoke.py` (`slow`) | `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map`; a run killed during its final validation keeps the final epoch's weights and `--resume` finishes it; `val_policy:` (`geomean` with weights, `pooled`) with a target without a val: per-source and combined fitness in `source_results.txt`; `smooth: 2` with `--close-mosaic 1` (`fitness_smooth.txt` windows, `best.pt`, `recent/` removed) |
 
 **Earlier manual checks**, all on CPU with synthetic data (generated frames with known objects; real camera data and
 GPUs were not available):

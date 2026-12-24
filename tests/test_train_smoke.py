@@ -83,6 +83,18 @@ def test_val_policy_fitness_from_several_sources(data):
         assert rows[0][-1] == 'fitness' and [r[1] for r in rows[1:]] == ['camA', 'camB', f'[{combine}]']
         assert all(r[-1] != '-' for r in rows[1:])
         assert len((run / 'results.txt').read_text().splitlines()) == 1 and (run / 'weights' / 'best.pt').exists()
+    # fitness smoothing (val_policy smooth: 2) with --close-mosaic 1: windows 0-1 and the close-mosaic epoch 2 alone
+    d = {**base, 'val_policy': {'sources': ['camA', 'camB'], 'smooth': 2}}
+    p = root / 'policy_smooth.yaml'
+    p.write_text(yaml.safe_dump(d))
+    run, log = train(root, p, 'policy_smooth', '--close-mosaic', '1', epochs=3)
+    assert 'best.pt = the best epoch of the best window of 2 validated epochs' in log
+    assert 'shorter than the window (2)' in log
+    rows = [ln.split() for ln in (run / 'fitness_smooth.txt').read_text().splitlines()]
+    assert [r[1] for r in rows[1:]] == ['0-1', '2-2'], rows  # 1-2 spans the switch: no window
+    assert (run / 'weights' / 'best.pt').exists() and not (run / 'weights' / 'recent').exists()
+    import torch
+    assert torch.load(run / 'weights' / 'last.pt', map_location='cpu', weights_only=False)['epoch'] == -1  # stripped
 
 
 def test_train_plain_p2_wiou_slide_is_reproducible(data):

@@ -51,6 +51,7 @@ label_folder: labels    # /dir/images/x.jpg -> /dir/<label_folder>/x.txt
 #   sources: [camA, camB]        # each needs its own val:; the other sources' val sets are reported only
 #   combine: mean                # mean (default) | geomean | min | pooled
 #   weights: {camA: 0.5, camB: 0.5}   # mean / geomean only; default equal; or `weights: count` (by val images)
+#   smooth: 5                    # optional: best.pt from the best window of 5 epochs, not a lucky single epoch
 
 # --- Sources -----------------------------------------------------------------------------------------------------------
 # weight: training share (relative, normalised): 30 / 40 / 30 = 30% / 40% / 30% of the training samples.

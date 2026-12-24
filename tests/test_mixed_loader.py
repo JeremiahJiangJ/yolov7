@@ -306,3 +306,35 @@ def test_combine_fitness_and_pooled_metrics():
     assert m_small[2] < m_pool[2] < m_big[2] and m_pool[2] - m_small[2] > 2 * (m_big[2] - m_pool[2])
     assert maps[0] == pytest.approx(m_big[3])
     assert pooled_metrics([], 1)[0] == (0.0, 0.0, 0.0, 0.0)
+
+
+def test_fitness_smoother_windows():
+    from utils.metrics import FitnessSmoother
+    # a lone spike (epoch 2) loses to a good stretch; within the best window, its best epoch is picked
+    fit = [0.1, 0.2, 0.9, 0.2, 0.3, 0.5, 0.55, 0.6, 0.58, 0.57]
+    s = FitnessSmoother(3)
+    out = [s.update(e, f) for e, f in enumerate(fit)]
+    assert out[0] is None and out[1] is None  # no partial windows
+    assert out[2]['window'] == (0, 2) and out[2]['pick'] == 2 and out[2]['improved']
+    assert s.best['window'] == (7, 9) and s.best['pick'] == 7  # mean 0.583 beats 0.433 around the spike
+    assert s.best['mean'] == pytest.approx(np.mean(fit[7:10]))
+    assert s.keep() == {7, 8, 9}
+    # the state survives a resume
+    t = FitnessSmoother(3, s.state())
+    assert t.best == s.best and t.hist == s.hist
+    # windows never span the --close-mosaic switch; a short close-mosaic segment is one window at the final epoch
+    s = FitnessSmoother(3)
+    for e, f in enumerate([0.5, 0.5, 0.5, 0.5]):
+        s.update(e, f, 0)
+    assert s.update(4, 0.9, 1) is None  # epochs 2-4 span the switch: no window
+    w = s.update(5, 0.9, 1, final=True)  # the close-mosaic segment (4-5): one shorter window at the end
+    assert w['window'] == (4, 5) and w['improved'] and s.best['pick'] in (4, 5)
+    # fewer validated epochs than the window (e.g. --notest): the best single epoch
+    s = FitnessSmoother(5)
+    s.update(0, 0.3)
+    assert s.update(1, 0.4, final=True) is None and s.fallback() == 1
+    with pytest.raises(AssertionError):
+        FitnessSmoother(1)
+    assert policy_cfg({'sources': ['A'], 'smooth': 5}).val_policy.smooth == 5
+    with pytest.raises(AssertionError, match='smooth is a window'):
+        policy_cfg({'sources': ['A'], 'smooth': 1})

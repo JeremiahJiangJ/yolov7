@@ -139,6 +139,7 @@ class ValPolicy:
     sources: list
     combine: str = 'mean'
     weights: object = None
+    smooth: int = 0  # best.pt from the best window of this many epochs (utils/metrics.py: FitnessSmoother); 0: off
 
     def source_weights(self, counts=None):
         """Normalised weights, in the order of `sources`. counts: {name: val images} (weights: count)."""
@@ -158,8 +159,8 @@ def parse_val_policy(spec, sources):
     if spec is None:
         return None
     assert isinstance(spec, dict), f'val_policy must be a mapping (sources, combine, weights), got {spec!r}'
-    unknown = set(spec) - {'sources', 'combine', 'weights'}
-    assert not unknown, f'val_policy: unknown keys {sorted(unknown)}, expected sources, combine, weights'
+    unknown = set(spec) - {'sources', 'combine', 'weights', 'smooth'}
+    assert not unknown, f'val_policy: unknown keys {sorted(unknown)}, expected sources, combine, weights, smooth'
     names = spec.get('sources')
     assert isinstance(names, list) and names, 'val_policy: sources must be a non-empty list of train_sources names'
     names = [str(n) for n in names]
@@ -181,9 +182,12 @@ def parse_val_policy(spec, sources):
             weights = {str(k): float(v) for k, v in weights.items()}
             assert all(v >= 0 for v in weights.values()) and sum(weights.values()) > 0, \
                 'val_policy: weights must be >= 0, not all 0'
+    smooth = spec.get('smooth') or 0
+    assert isinstance(smooth, int) and (smooth == 0 or smooth >= 2), \
+        f'val_policy: smooth is a window of epochs (>= 2, or 0 for off), got {smooth!r}'
     if len(names) == 1 and combine != 'mean':
         logger.info(f'val_policy: one source ({names[0]}): combine {combine} is the same as its own fitness')
-    return ValPolicy(names, combine, weights)
+    return ValPolicy(names, combine, weights, smooth)
 
 
 class MixedConfig:

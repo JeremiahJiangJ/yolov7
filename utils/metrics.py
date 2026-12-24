@@ -66,6 +66,56 @@ def pooled_metrics(stats_list, nc, area_int=None, v5_metric=False):
     return (float(mp), float(mr), float(map50), float(mean_ap)), maps, area_results
 
 
+class FitnessSmoother:
+    """best.pt from the best window of k consecutive validated epochs (--fitness-smooth / val_policy smooth:): the
+    window with the highest mean fitness wins, and its epoch with the highest own fitness is the one saved, so a single
+    lucky epoch cannot win on its own. Windows never span the --close-mosaic switch (segment 0: before, 1: after); a
+    close-mosaic segment shorter than k counts as one shorter window at the final epoch. With fewer than k validated
+    epochs in all (e.g. --notest), the best single epoch is used (fallback()). State survives --resume (state())."""
+
+    def __init__(self, k, state=None):
+        assert int(k) >= 2, f'fitness smoothing needs a window of at least 2 epochs, got {k}'
+        self.k = int(k)
+        state = state or {}
+        self.hist = [tuple(h) for h in state.get('hist', [])]  # (epoch, fitness, segment) of every validated epoch
+        self.best = state.get('best')  # {'window': (first, last), 'mean': ..., 'pick': epoch, 'pick_fitness': ...}
+
+    def state(self):
+        return {'k': self.k, 'hist': [list(h) for h in self.hist], 'best': self.best}
+
+    def update(self, epoch, fi, segment=0, final=False):
+        """Add a validated epoch. Returns its window {'window', 'mean', 'pick', 'pick_fitness', 'improved'} once a
+        full window ends here (else None); improved: it is the best window so far (best.pt = its 'pick')."""
+        self.hist.append((int(epoch), float(fi), int(segment)))
+        tail = []
+        for h in reversed(self.hist):
+            if h[2] != segment or len(tail) == self.k:
+                break
+            tail.append(h)
+        tail.reverse()
+        if not (len(tail) == self.k or (final and segment > 0)):
+            return None
+        mean = float(np.mean([h[1] for h in tail]))
+        pick = max(tail, key=lambda h: h[1])
+        w = {'window': (tail[0][0], tail[-1][0]), 'mean': mean, 'pick': pick[0], 'pick_fitness': pick[1]}
+        w['improved'] = self.best is None or mean > self.best['mean']
+        if w['improved']:
+            self.best = {k: w[k] for k in ('window', 'mean', 'pick', 'pick_fitness')}
+        return w
+
+    def fallback(self):
+        """No full window in the whole run: the best single validated epoch, as without smoothing (or None)."""
+        if self.best is not None or not self.hist:
+            return None
+        e, f, _ = max(self.hist, key=lambda h: h[1])
+        self.best = {'window': (e, e), 'mean': f, 'pick': e, 'pick_fitness': f}
+        return e
+
+    def keep(self):
+        """Epochs whose checkpoints may still be picked: the last k validated ones (all of them before a window)."""
+        return {h[0] for h in self.hist[-self.k:]}
+
+
 def area_bins(area_int):
     # Area cut points [a, b, ...] -> [(lo, hi, name), ...] covering [0, inf), each bin lo <= area < hi
     edges = [0.0] + sorted({float(a) for a in area_int}) + [float("inf")]
