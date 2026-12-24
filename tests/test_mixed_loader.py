@@ -181,9 +181,9 @@ def test_epoch_size_target_uses_the_mean_weight_over_a_schedule():
 
 
 def test_schedule_validation():
-    with pytest.raises(AssertionError):  # a point must list every source
+    with pytest.raises(AssertionError, match='must list exactly'):  # a point must list every source
         WeightSchedule(['A', 'B'], [1, 1], {'points': [{'epoch': 2, 'weights': {'A': 1}}]}, 10)
-    with pytest.raises(AssertionError):  # points must move forward
+    with pytest.raises(AssertionError, match='strictly increasing'):  # points must move forward
         WeightSchedule(['A', 'B'], [1, 1], {'points': [{'epoch': 0, 'weights': {'A': 1, 'B': 1}}]}, 10)
 
 
@@ -252,9 +252,13 @@ def test_jpeg_compression_only_in_training_and_only_where_set(sources, hyp):
     kw = dict(augment=True, hyp=hyp, resize='native', jpeg_prob=1.0, jpeg_quality=[10, 10])
     per_image = LoadImagesAndLabels(sources['A'], 640, 4, jpeg_stage='image', **kw)
     per_sample = LoadImagesAndLabels(sources['A'], 640, 4, **kw)  # the default stage
-    val = LoadImagesAndLabels(sources['A'], 640, 4, augment=False, hyp=hyp, resize='native', jpeg_prob=1.0)
-    a, b, c = load_image(plain, 0)[0], load_image(per_image, 0)[0], load_image(val, 0)[0]
-    assert np.array_equal(a, c)  # validation never compressed
+    a, b = load_image(plain, 0)[0], load_image(per_image, 0)[0]
+    # validation never compressed, at either stage: the val samples equal those of a source without jpeg_prob
+    clean_val = LoadImagesAndLabels(sources['A'], 640, 4, augment=False, hyp=hyp, resize='native')
+    for stage in ('sample', 'image'):
+        val = LoadImagesAndLabels(sources['A'], 640, 4, augment=False, hyp=hyp, resize='native', jpeg_prob=1.0,
+                                  jpeg_stage=stage)
+        assert all(torch.equal(val[i][0], clean_val[i][0]) for i in range(2)), stage
     assert b.shape == a.shape and b.dtype == np.uint8 and not np.array_equal(a, b)
     assert np.array_equal(b, jpeg_compress(a, 10))  # jpeg_stage image: quality 10, exactly the re-encoded frame
     assert np.abs(jpeg_compress(a, 95).astype(int) - a).mean() < np.abs(b.astype(int) - a).mean()

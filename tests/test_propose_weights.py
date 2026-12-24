@@ -45,8 +45,16 @@ def weights(snip):
 def test_generalist_with_simulated_source_and_caps(counts_yaml):
     snip = snippet(propose(counts_yaml, '--purpose', 'generalist', '--simulated', 'sim', '--max-repeat', '300',
                            '--epochs', '100', *frames_args()).stdout)
-    assert weights(snip) == {'camA': 15.7, 'camB': 40.9, 'camC': 23.3, 'D': 3.7, 'F': 1.4, 'sim': 15}
-    assert snip['epoch_size'] == 60075  # the real frames
+    w = weights(snip)
+    assert w['sim'] == 15 and abs(sum(w.values()) - 100) < 0.2  # the simulated source's fixed share, then the rest
+    assert snip['epoch_size'] == sum(n for k, n in FRAMES.items() if k != 'sim')  # the real frames
+    # uncapped sources: shares ~ sqrt(frames), the large ones leading
+    per_sqrt = [w[k] / FRAMES[k] ** 0.5 for k in ('camA', 'camB', 'camC')]
+    assert max(per_sqrt) / min(per_sqrt) < 1.01, per_sqrt
+    # the small sources would repeat each frame more than --max-repeat at their sqrt share: held at (just under) the cap
+    for k in ('D', 'F'):
+        repeats = w[k] / 100 * snip['epoch_size'] * 100 / FRAMES[k]
+        assert 280 <= repeats <= 300 and w[k] < np.mean(per_sqrt) * FRAMES[k] ** 0.5, (k, repeats)
     assert [s for s in snip['train_sources'] if s['name'] == 'sim'][0]['simulated'] is True
 
 

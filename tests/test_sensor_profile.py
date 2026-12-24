@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import random
 import types
 
@@ -328,11 +329,17 @@ def test_mixed_loader_end_to_end(sources, curated, hyp, profile_files):
     cfg = MixedConfig(copy.deepcopy(data))
     loader, dataset = create_mixed_dataloader(cfg, 640, 8, 32, OPT, hyp=hyp, workers=0, seed=1, epochs=1)
     assert dataset.datasets[0].sensor is None and dataset.datasets[1].sensor is not None
+    noise = {'A': [], 'curated': []}
     for imgs, targets, paths, _ in loader:
         for j, p in enumerate(paths):
             img = imgs[j].numpy().transpose(1, 2, 0)[:, :, ::-1]
             _, missing = unlabelled_objects(img, sample_boxes(targets[targets[:, 0] == j], img.shape))
             assert missing == 0, p  # objects are still where their labels are
+            # high-frequency energy: the fixtures are flat colours, the profile adds the sensor's noise and blur
+            hf = np.abs(img.astype(np.int16) - cv2.medianBlur(np.ascontiguousarray(img), 3)).mean()
+            noise['A' if os.path.basename(p).startswith('A_') else 'curated'].append(hf)
+    # the profile reaches every sample of its source (profile_prob 1), and only that source
+    assert noise['A'] and noise['curated'] and max(noise['A']) < 0.1 and min(noise['curated']) > 0.5, noise
 
 
 # ------------------------------------------------------------------ tools/calibrate_curated.py
@@ -353,10 +360,18 @@ def test_calibrate_tool_writes_and_resumes(sources, curated, tmp_path, capsys, p
     assert res['format'] == 'sensor_aug_source/3' and res['n'] == res['of'] > 0 and res['scales'][3] == 1.0
     assert res['source']['modality'] == 'rgb' and 'noise_gain' not in res  # sensor-independent: any profile works
     assert len(res['tone_stats']['hist_L']) == 256
-    img = (np.random.default_rng(0).random((64, 64, 3)) * 255).astype(np.uint8)  # the tone step works from the stats
-    toned = sensor_aug.apply(img, dict(PROFILE, noise_gain=[1.0] * 12), {0: res}, 1.0, np.random.default_rng(0),
-                             steps=('blur', 'noise', 'tone', 'jpeg'))
-    assert toned.shape == img.shape
+    lightness = np.linspace(0, 1, 256)
+    frame = np.full((64, 64, 3), 60, np.uint8)  # like the dataset's frames: flat grey and a white object
+    frame[20:30, 20:30] = 255
+
+    def toned(cdf):  # a sensor whose lightness distribution has this CDF
+        prof = dict(PROFILE, noise_gain=[1.0] * 12, tone={'cdf_L': cdf.tolist()})
+        return sensor_aug.apply(frame, prof, {0: res}, 1.0, np.random.default_rng(0), steps=('tone',)).astype(float)
+    dark, bright = toned(lightness ** 0.3), toned(lightness ** 3)  # most of the dark sensor's pixels are dark
+    assert np.array_equal(sensor_aug.apply(frame, dict(PROFILE, noise_gain=[1.0] * 12), {0: res}, 1.0,
+                                           np.random.default_rng(0), steps=('tone',)), frame)  # no tone in the profile
+    # the dataset's grey lands where each sensor's lightness distribution puts it
+    assert dark[0, 0].mean() < 60 < bright[0, 0].mean() and bright[0, 0].mean() - dark[0, 0].mean() > 50
     assert 'dsB.rgb.json: NOT calibrated' in text  # 3 tiles: too few frames
     main(['--data', str(y), '--out', str(out), '--workers', '1'])
     assert 'dsA.rgb.json: exists, skipped' in capsys.readouterr().out

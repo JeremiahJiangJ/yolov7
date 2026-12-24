@@ -107,6 +107,15 @@ def delete_label_caches_at_exit():
             signal.signal(getattr(signal, name), on_signal)
 
 
+def check_label_classes(labels, nc, where):
+    """Val / test labels must use the model's classes: a label of class >= nc can never be matched, so it would count
+    as a missed object and silently lower recall and mAP (e.g. 6-class sensor val sets for a 1-class model)."""
+    mlc = max((int(l[:, 0].max()) for l in labels if len(l)), default=-1)
+    assert mlc < nc, (f'{where}: label class {mlc} but the model has nc={nc} (classes 0-{nc - 1}): those objects '
+                      f'could never be detected and would count as missed. Use --single-cls (every class as one), '
+                      f'or labels / nc that match')
+
+
 def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=False, cache=False, pad=0.0, rect=False,
                       rank=-1, world_size=1, workers=8, image_weights=False, quad=False, prefix='', cache_path=None,
                       label_folder_name=DEFAULT_LABEL_FOLDER, seed=None, resize='fit', fg_crop_prob=0.5,

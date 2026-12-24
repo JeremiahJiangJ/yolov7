@@ -76,17 +76,6 @@ def test_box_loss_nwd_blend(hyp):
     assert torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize('cfg', [TINY, P2])
-def test_training_step_with_nwd(cfg, hyp):
-    m = build(cfg, {**hyp, 'nwd': 0.5})
-    m.train()
-    x = torch.rand(2, 3, 256, 256)
-    targets = torch.tensor([[0, 0, 0.5, 0.5, 0.02, 0.02], [1, 1, 0.3, 0.3, 0.05, 0.05]])
-    loss = ComputeLossOTA(m)(m(x), targets, x)[0]
-    loss.backward()
-    assert torch.isfinite(loss).all()
-
-
 def test_wise_iou_v3():
     import math
     from utils.loss import WIoUState, wiou_v3
@@ -101,11 +90,6 @@ def test_wise_iou_v3():
     state.mean = l_iou / 3  # beta = 3 = delta: focusing weight 1
     state.momentum = 0.0
     assert math.isclose(wiou_v3(p, t, state).item(), math.exp(0.25 / enclosing) * l_iou, rel_tol=1e-5)
-    # non-monotonic focusing: the weight peaks for ordinary boxes (beta = 1 / ln(alpha), about 1.56) and is low for
-    # very good boxes (beta near 0) and outliers (beta large, e.g. loose or wrong labels)
-    r = lambda beta: beta / (3 * 1.9 ** (beta - 3))  # noqa: E731
-    peak = 1 / math.log(1.9)
-    assert r(peak) > max(r(1), r(3)) and r(0.1) < 0.3 and r(10) < 0.05
     state.momentum = 0.5
     wiou_v3(p.requires_grad_(), t, state)  # training: the running mean moves halfway to this batch's mean
     assert math.isclose(state.mean, 0.5 * l_iou / 3 + 0.5 * l_iou, rel_tol=1e-6)
@@ -129,14 +113,16 @@ def test_new_losses_off_by_default_and_validated(hyp):
     m = build(TINY, hyp)
     loss = ComputeLossOTA(m)
     assert loss.wiou is None and not isinstance(loss.BCEobj, SlideLoss)  # stock hyp: stock loss
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match='iou_loss must be ciou or wiou'):
         ComputeLossOTA(build(TINY, {**hyp, 'iou_loss': 'giou'}))
 
 
 @pytest.mark.parametrize('cfg', [TINY, P2])
 @pytest.mark.parametrize('loss_cls', [ComputeLoss, ComputeLossOTA])
 def test_training_step_with_wiou_slide_nwd(cfg, loss_cls, hyp):
-    m = build(cfg, {**hyp, 'iou_loss': 'wiou', 'slide': 1, 'nwd': 0.5})
+    """Every added loss option together trains (finite loss, gradients): Wise-IoU, slide loss, NWD box loss and,
+    for the OTA loss, NWD in the assignment."""
+    m = build(cfg, {**hyp, 'iou_loss': 'wiou', 'slide': 1, 'nwd': 0.5, 'nwd_assign': 0.5})
     m.train()
     x = torch.rand(2, 3, 256, 256)
     targets = torch.tensor([[0, 0, 0.5, 0.5, 0.02, 0.02], [1, 1, 0.3, 0.3, 0.05, 0.05]])
@@ -177,13 +163,3 @@ def test_nwd_assignment_gives_small_objects_more_positives(cfg, px, stock_n, hyp
         return sum(len(b) for b in bs)
 
     assert positives(hyp) == stock_n and positives({**hyp, 'nwd_assign': 0.5}) >= 2 * stock_n
-
-
-def test_training_step_with_nwd_assignment(hyp):
-    m = build(P2, {**hyp, 'nwd_assign': 0.5, 'nwd': 0.5})
-    m.train()
-    x = torch.rand(2, 3, 256, 256)
-    targets = torch.tensor([[0, 0, 0.5, 0.5, 0.02, 0.02], [1, 1, 0.3, 0.3, 0.2, 0.2]])
-    loss = ComputeLossOTA(m)(m(x), targets, x)[0]
-    loss.backward()
-    assert torch.isfinite(loss).all()

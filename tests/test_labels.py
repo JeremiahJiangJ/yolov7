@@ -6,7 +6,7 @@ import random
 import numpy as np
 import pytest
 
-from conftest import LABELS, make_source, sample_boxes, unlabelled_objects
+from conftest import LABELS, make_source, sample_boxes, stray_labels, unlabelled_objects
 from utils.datasets import LoadImagesAndLabels, delete_label_caches_at_exit
 
 
@@ -47,12 +47,18 @@ def test_native_samples_keep_every_visible_label(mixed_sizes, hyp, variant):
             c, m = unlabelled_objects(im, boxes, thr=120)
             checked, missing = checked + c, missing + m
     assert checked > 100 and missing == 0, f'{missing} of {checked} objects without a label'
+    if variant != 'mixup':  # and every label box is on an object (blended mixup objects are too dim to tell)
+        boxes = [stray_labels(im, b) for im, b in samples(ds, 120)]
+        assert sum(c for c, _ in boxes) > 100 and sum(x for _, x in boxes) == 0, boxes
 
 
 def test_fit_resize_keeps_every_visible_label(mixed_sizes, hyp):
+    hyp.update(mixup=0.0)  # blended objects are too dim for these checks (covered by the native mixup variant)
     ds = LoadImagesAndLabels(mixed_sizes, 640, 16, augment=True, hyp=hyp, resize='fit')
     checked, missing = count_unlabelled(ds, 80)
     assert checked > 50 and missing == 0
+    boxes = [stray_labels(im, b) for im, b in samples(ds, 80)]
+    assert sum(c for c, _ in boxes) > 50 and sum(x for _, x in boxes) == 0, boxes
 
 
 def test_fg_crop_puts_an_object_in_every_crop(mixed_sizes, hyp):
@@ -117,18 +123,26 @@ def test_cache_is_rebuilt_when_labels_change(three_folders):
 
 
 def test_cache_is_rebuilt_for_another_label_folder(tmp_path):
+    """One cache file shared by two label folders (an explicit --train-cache-path): the second run must not read the
+    first folder's labels from it."""
     src = make_source(tmp_path, 's', (320, 320), (60, 60, 60), 3)
     other = tmp_path / 's' / 'labels_other'
     other.mkdir()
-    for i in range(3):
-        (other / f's_{i}.txt').write_text('0 0.5 0.5 0.2 0.2\n0 0.2 0.2 0.1 0.1\n0 0.8 0.8 0.1 0.1\n')
-    assert sum(len(l) for l in LoadImagesAndLabels(src, 640, 1).labels) == 6
-    assert sum(len(l) for l in LoadImagesAndLabels(src, 640, 1, label_folder_name='labels_other').labels) == 9
+    for f in sorted((tmp_path / 's' / LABELS).glob('*.txt')):
+        rows = [r.split() for r in f.read_text().splitlines()]
+        # same file sizes (the size hash cannot tell them apart), other boxes: x and y swapped
+        (other / f.name).write_text(''.join(f'{c} {y} {x} {h} {w}\n' for c, x, y, w, h in rows))
+    cache = tmp_path / 'shared.cache'
+    a = LoadImagesAndLabels(src, 640, 1, cache_path=cache).labels
+    b = LoadImagesAndLabels(src, 640, 1, cache_path=cache, label_folder_name='labels_other').labels
+    assert all(np.allclose(lb[:, [0, 2, 1, 4, 3]], la) for la, lb in zip(a, b))  # the other folder's boxes
+    again = LoadImagesAndLabels(src, 640, 1, cache_path=cache).labels  # and back
+    assert all(np.array_equal(x, y) for x, y in zip(a, again))
 
 
 def test_missing_label_folder_is_an_error(tmp_path):
     src = make_source(tmp_path, 's', (320, 320), (60, 60, 60), 3)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match='no_such_folder'):
         LoadImagesAndLabels(src, 640, 1, label_folder_name='no_such_folder')
 
 
@@ -140,32 +154,54 @@ def test_missing_label_files_are_background(three_folders):
     assert sum(len(l) == 0 for l in ds.labels) == 5  # trained as background: the scan line reports 5 missing
 
 
-def test_caches_are_deleted_at_exit_registration():
-    # train.py / test.py call this; it registers an atexit handler (idempotent)
-    delete_label_caches_at_exit()
-    delete_label_caches_at_exit()
-
-
-def test_concurrent_runs_share_a_label_cache(tmp_path):
-    """Several processes building the same dataset at once (parallel seeds, propose_weights.py runs) all succeed and
-    leave no temporary files. Cache writes are atomic (temporary file, then rename), so a reader never sees a
-    half-written cache; the race is rare at this size, so this is a smoke test rather than a reproduction."""
+@pytest.mark.parametrize('how', ['exit', 'sigterm'])
+def test_label_caches_are_deleted_at_exit(tmp_path, how):
+    """Caches go when the run ends normally or is stopped by SIGTERM (a scheduler), so a later run with edited labels
+    cannot read stale ones; a forked worker exiting first must not delete them under the running process."""
     import subprocess
     import sys
     from conftest import ROOT
-    src = make_source(tmp_path, 's', (320, 320), (60, 60, 60), 400, seed=3)
-    code = ('import sys; sys.path.insert(0, sys.argv[1]); import utils.general; '
-            'from utils.datasets import LoadImagesAndLabels; '
-            'd = LoadImagesAndLabels(sys.argv[2], 640, 1); assert sum(len(l) for l in d.labels) == 800')
-    for _ in range(3):
-        for f in (tmp_path / 's').glob('*.cache'):
-            f.unlink()
-        procs = [subprocess.Popen([sys.executable, '-c', code, str(ROOT), src], stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, text=True) for _ in range(4)]
-        for p in procs:
-            _, err = p.communicate(timeout=300)
-            assert p.returncode == 0, err[-2000:]
-    assert not list((tmp_path / 's').glob('*.tmp'))
+    src = make_source(tmp_path, 's', (320, 320), (60, 60, 60), 3)
+    code = f"""
+import os, signal, sys
+sys.path.insert(0, {str(ROOT)!r})
+from pathlib import Path
+from utils.datasets import LoadImagesAndLabels, delete_label_caches_at_exit
+delete_label_caches_at_exit()
+d = LoadImagesAndLabels({src!r}, 640, 1)
+assert d.cache_file.exists()
+pid = os.fork()
+if pid == 0:
+    sys.exit(0)  # a worker leaving: runs the inherited atexit handlers
+os.waitpid(pid, 0)
+print('after worker exit:', d.cache_file.exists(), flush=True)
+if {how!r} == 'sigterm':
+    os.kill(os.getpid(), signal.SIGTERM)
+"""
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=120)
+    assert 'after worker exit: True' in r.stdout, r.stdout + r.stderr
+    assert r.returncode == (0 if how == 'exit' else 128 + 15)
+    assert not list((tmp_path / 's').glob('*.cache'))
+
+
+def test_failed_cache_write_leaves_the_old_cache_intact(tmp_path, monkeypatch):
+    """Cache writes go to a temporary file renamed into place: a run that dies mid-write (or another run reading at
+    the same time, e.g. parallel seeds) never sees a half-written cache."""
+    import utils.datasets as D
+    real_replace = D.os.replace
+    src = make_source(tmp_path, 's', (320, 320), (60, 60, 60), 3)
+    d = LoadImagesAndLabels(src, 640, 1)
+    before = d.cache_file.read_bytes()
+    (tmp_path / 's' / 'labels_upright' / 's_0.txt').write_text('0 0.5 0.5 0.3 0.3\n')  # stale: forces a re-cache
+
+    def fail(a, b):
+        raise OSError('killed mid-write')
+    monkeypatch.setattr(D.os, 'replace', fail)
+    with pytest.raises(OSError, match='killed mid-write'):
+        LoadImagesAndLabels(src, 640, 1)
+    assert d.cache_file.read_bytes() == before  # the complete old cache, never a partial new one
+    monkeypatch.setattr(D.os, 'replace', real_replace)
+    assert sum(len(l) for l in LoadImagesAndLabels(src, 640, 1).labels) == 5  # the next run rebuilds it
 
 
 def test_class_audit_by_source_shows_scale_consistency(tmp_path):

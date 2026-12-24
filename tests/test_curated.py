@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 import pytest
 
-from conftest import sample_boxes, unlabelled_objects
+from conftest import sample_boxes, stray_labels, unlabelled_objects
 from utils.curated import CuratedImagesAndLabels, CuratedSpec, parse_source, select
 from utils.mixed_data import (MixedConfig, create_mixed_dataloader, create_val_dataloader, source_images,
                               train_class_frames)
@@ -53,6 +53,11 @@ def test_labels(curated):
     np.testing.assert_allclose(t0[:, 1:], [[1012, 520, 24, 40]], atol=1e-3)
     assert len(t1) == 2 and len(t2) == 1
     assert all((x[:, 0] == 0).all() for x in sel.labels)
+    # min_in_window: the car is only 60% inside tile 0, so at 0.7 it is dropped there (not a clipped stub) and kept
+    # whole in tile 1
+    strict = select(spec(curated, min_in_window=0.7)[0])
+    lab7 = dict(zip(strict.ids, strict.labels))
+    assert len(lab7['dsB/big.png#0']) == 0 and len(lab7['dsB/big.png#1']) == 2
 
 
 def test_vehicle_class(curated):
@@ -67,7 +72,7 @@ def test_frames_as_loaded_have_every_vehicle_labelled(curated, hyp):
         img = img.numpy().transpose(1, 2, 0)[:, :, ::-1]
         checked, missing = unlabelled_objects(img, sample_boxes(labels, img.shape))
         assert missing == 0, path
-    assert d.img_files[0] == 'dsA/images/a0.png#0'
+        assert stray_labels(img, sample_boxes(labels, img.shape))[1] == 0, path  # every box on its vehicle
 
 
 def test_val_spec(curated):

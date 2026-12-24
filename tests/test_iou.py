@@ -27,10 +27,10 @@ def test_same_values_as_prod():
     wh1, wh2 = b1[:, 2:] - b1[:, :2], b2[:, 2:] - b2[:, :2]
     i = torch.min(wh1[:, None], wh2[None]).prod(2)
     torch.testing.assert_close(wh_iou(wh1, wh2), i / (wh1[:, None].prod(2) + wh2[None].prod(2) - i), rtol=0, atol=0)
-    for f in (box_giou, box_ciou, box_diou):  # pairwise; the diagonal of identical sets is 1
-        r = f(b1, b1)
-        assert r.shape == (7, 7) and torch.allclose(r.diagonal(), torch.ones(7))
-        assert (r <= 1 + 1e-6).all()
+    # GIoU / CIoU / DIoU: the same values as torchvision's independent implementations, off-diagonal pairs included
+    from torchvision.ops import complete_box_iou, distance_box_iou, generalized_box_iou
+    for f, ref in ((box_giou, generalized_box_iou), (box_ciou, complete_box_iou), (box_diou, distance_box_iou)):
+        torch.testing.assert_close(f(b1, b2), ref(b1, b2), rtol=1e-5, atol=1e-6)
 
 
 def test_no_prod_reductions_in_torch_code():

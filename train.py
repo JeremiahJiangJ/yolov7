@@ -29,7 +29,7 @@ from models.experimental import attempt_load
 from models.yolo import Model
 from utils.autoanchor import check_anchors
 from utils.datasets import create_dataloader, rebuild_loader, parse_resize, delete_label_caches_at_exit, \
-    DEFAULT_LABEL_FOLDER
+    check_label_classes, DEFAULT_LABEL_FOLDER
 from utils.mixed_data import MixedConfig, is_mixed, create_mixed_dataloader, create_val_dataloader, usage_totals, \
     usage_report, measure_sources
 from utils.sensor_profile import parse_sensor
@@ -103,6 +103,8 @@ def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, 
             loader = create_val_dataloader(src, imgsz, batch_size, gs, opt, hyp=hyp,
                                            workers=opt.val_workers or opt.workers,
                                            prefix=colorstr(f'test[{src.name}]: '), kind='test')
+            check_label_classes(loader.dataset.labels, 1 if opt.single_cls else int(data_dict['nc']),
+                                f'test[{src.name}]')
             r = test.test(data_dict, batch_size=batch_size, imgsz=imgsz, model=model,
                           single_cls=opt.single_cls, dataloader=loader, save_dir=save_dir, verbose=False,
                           plots=False, v5_metric=opt.v5_metric)[0]
@@ -447,6 +449,9 @@ def train(hyp, opt, device, tb_writer=None):
                                            cache_path=opt.test_cache_path, label_folder_name=opt.label_folder_name,
                                            seed=data_seed, resize=parse_resize(data_dict.get('resize', 'fit')),
                                            gray_prob=data_dict.get('to_gray', 0.0))[0]  # gray if to_gray is 1
+
+        for name, loader in [('val', testloader)] + [(f'val[{n}]', ld) for n, ld in fit_val + source_val]:
+            check_label_classes(loader.dataset.labels, nc, name)  # e.g. a 6-class val set for a 1-class model
 
         # Where every label cache of this run lives (to clean up afterwards)
         caches = [d.cache_file for d in (dataset.datasets if mixed else [dataset])] + \

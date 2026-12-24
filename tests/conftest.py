@@ -82,6 +82,23 @@ def unlabelled_objects(img_hwc, boxes_xywh_px, thr=200, min_px=8):
     return checked, missing
 
 
+def stray_labels(img_hwc, boxes_xywh_px, thr=120, min_px=8, fill=0.5):
+    """The reverse of unlabelled_objects(): label boxes that are not on an object (less than `fill` of the box bright),
+    e.g. boxes shifted, scaled or kept after their object was cropped away. Only boxes fully inside the sample and at
+    least min_px a side (cut ones are clipped to the edge). thr 120 keeps objects bright under the HSV value
+    augmentation (x 0.6) and the background (60, x 1.4) and mosaic padding (114) dark. Returns (checked, stray)."""
+    H, W = img_hwc.shape[:2]
+    bright = img_hwc.min(2) >= thr
+    checked = stray = 0
+    for cx, cy, bw, bh in boxes_xywh_px:
+        x1, y1, x2, y2 = int(round(cx - bw / 2)), int(round(cy - bh / 2)), int(round(cx + bw / 2)), int(round(cy + bh / 2))
+        if bw < min_px or bh < min_px or x1 <= 0 or y1 <= 0 or x2 >= W or y2 >= H:
+            continue
+        checked += 1
+        stray += bright[y1:y2, x1:x2].mean() < fill
+    return checked, stray
+
+
 def sample_boxes(labels, shape):
     """LoadImagesAndLabels labels_out (n, 6: _, cls, x, y, w, h normalised) -> (n, 4) xywh pixels."""
     H, W = shape[:2]
@@ -143,7 +160,7 @@ def make_curated(root):
     for i in range(3):  # dsA ir train
         add_image('dsA', 'train', f'ir/a{i}.png', (640, 512), 'ir', squares(2, 640, 512), [(0, 0, 640, 512)],
                   dict(flags_all, cur_bal_rank=i))
-    # dsB: a 2400 x 1024 satellite image in 3 tiles; a car across the first tile edge (60% in tile 0, 40% in tile 1)
+    # dsB: a 2400 x 1024 satellite image in 3 tiles; a car across tile 0's right edge (60% inside it, whole in tile 1)
     add_image('dsB', 'train', 'big.png', (2400, 1024), 'rgb',
               [('car', (1000, 500, 1040, 540)), ('truck', (1500, 200, 1540, 260))],
               [(0, 0, 1024, 1024), (824, 0, 1848, 1024), (1376, 0, 2400, 1024)], dict(flags_all, cur_bal_rank=9))

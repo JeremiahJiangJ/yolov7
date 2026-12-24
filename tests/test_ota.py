@@ -56,11 +56,21 @@ def test_matching_equals_upstream():
 
 
 def test_saturated_scores_do_not_give_nan():
-    # under AMP an fp16 sigmoid of 1 made upstream's cost inf / NaN; the new cost stays finite and still matches
+    """Under AMP, confident correct detections have class and objectness sigmoids of exactly 1, which made upstream's
+    cost inf / NaN (those candidates, the best ones, then lost the assignment). They must match as their slightly
+    less confident versions do."""
     txyxy, pxyxys, p_cls, p_obj, tcls = dense_scene(0, t=20, n=200, duplicates=False)
-    p_obj = torch.full_like(p_obj, 30.0).half()  # sigmoid == 1 in fp16
-    fg, matched = simota_match(txyxy, pxyxys, p_cls, p_obj, tcls, {})
-    assert fg.any() and len(matched) == int(fg.sum())
+    tcls = torch.zeros_like(tcls)  # one class; half the candidates detect it confidently
+
+    def match(logit):
+        c, o = p_cls.clone(), p_obj.clone()
+        c[::2], o[::2] = -logit, logit
+        c[::2, 0] = logit
+        return simota_match(txyxy, pxyxys, c, o.half(), tcls, {})
+    fg, matched = match(30.0)  # sigmoid == 1 in fp16 and fp32
+    ref_fg, ref_matched = match(15.0)  # not saturated in fp32
+    assert (fg.nonzero().flatten() % 2 == 0).sum() > 0  # the confident candidates are matched
+    assert torch.equal(fg, ref_fg) and torch.equal(matched, ref_matched)
 
 
 def build(nc=2):

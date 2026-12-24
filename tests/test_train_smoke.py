@@ -5,6 +5,7 @@
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 import yaml
 
@@ -48,6 +49,20 @@ def train(root, data_yaml, name, *extra, cfg='cfg/training/yolov7-tiny.yaml', ep
     return root / 'runs' / name, r.stdout + r.stderr
 
 
+def same_weights(best, epoch_ckpt):
+    """best.pt (stripped: model = the EMA, fp16) holds the same weights as an epoch_NNN.pt checkpoint's EMA."""
+    import torch
+    a = torch.load(best, map_location='cpu', weights_only=False)['model'].state_dict()
+    b = torch.load(epoch_ckpt, map_location='cpu', weights_only=False)['ema'].state_dict()
+    return a.keys() == b.keys() and all(torch.equal(a[k].half(), b[k].half()) for k in a)
+
+
+def fitness_by_epoch(run, column):
+    """{epoch: fitness} from source_results.txt rows whose source column is `column` (e.g. '[geomean]')."""
+    rows = [ln.split() for ln in (run / 'source_results.txt').read_text().splitlines()[1:]]
+    return {int(r[0].split('/')[0]): float(r[-1]) for r in rows if r[1] == column}
+
+
 def test_train_mixed_then_test(data):
     root, paths = data
     run, log = train(root, paths['mixed'], 'mixed', '--close-mosaic', '1', '--save-period', '1', epochs=3,
@@ -87,12 +102,24 @@ def test_val_policy_fitness_from_several_sources(data):
         d = {**base, 'val_policy': {'sources': ['camA', 'camB'], 'combine': combine, **extra}}
         p = root / f'policy_{combine}.yaml'
         p.write_text(yaml.safe_dump(d))
-        run, log = train(root, p, f'policy_{combine}', epochs=1)
+        run, log = train(root, p, f'policy_{combine}', epochs=3 if combine == 'geomean' else 1)
         assert f'fitness = {combine} of camA (8 images' in log and f'({combine} of camA ' in log, log[-3000:]
         rows = [ln.split() for ln in (run / 'source_results.txt').read_text().splitlines()]
-        assert rows[0][-1] == 'fitness' and [r[1] for r in rows[1:]] == ['camA', 'camB', f'[{combine}]']
+        assert rows[0][-1] == 'fitness' and [r[1] for r in rows[1:4]] == ['camA', 'camB', f'[{combine}]']
         assert all(r[-1] != '-' for r in rows[1:])
-        assert len((run / 'results.txt').read_text().splitlines()) == 1 and (run / 'weights' / 'best.pt').exists()
+        if combine == 'geomean':
+            # each epoch's combined row is the weighted geomean of its per-source rows (weights 3:1)
+            from utils.metrics import combine_fitness
+            fa, fb, fg = (fitness_by_epoch(run, c) for c in ('camA', 'camB', '[geomean]'))
+            for e in range(3):
+                assert fg[e] == pytest.approx(combine_fitness([fa[e], fb[e]], [0.75, 0.25], 'geomean'), rel=2e-3,
+                                              abs=1e-12), (e, fa, fb, fg)
+            # best.pt (no smoothing): the epoch with the highest combined fitness (the later one on a tie, as
+            # upstream), the very weights saved at that epoch
+            best_e = max(e for e in fg if fg[e] == max(fg.values()))
+            assert len(set(fg.values())) > 1, fg  # epochs that differ, or any epoch would pass
+            assert same_weights(run / 'weights' / 'best.pt', run / 'weights' / f'epoch_{best_e:03d}.pt'), fg
+        assert len((run / 'results.txt').read_text().splitlines()) == (3 if combine == 'geomean' else 1)
     # fitness smoothing (val_policy smooth: 2) with --close-mosaic 1: windows 0-1 and the close-mosaic epoch 2 alone
     d = {**base, 'val_policy': {'sources': ['camA', 'camB'], 'smooth': 2}}
     p = root / 'policy_smooth.yaml'
@@ -104,7 +131,17 @@ def test_val_policy_fitness_from_several_sources(data):
     assert 'shorter than the window (2)' in log
     rows = [ln.split() for ln in (run / 'fitness_smooth.txt').read_text().splitlines()]
     assert [r[1] for r in rows[1:]] == ['0-1', '2-2'], rows  # 1-2 spans the switch: no window
-    assert (run / 'weights' / 'best.pt').exists() and not (run / 'weights' / 'recent').exists()
+    # best.pt: the best window by mean fitness (the earlier one on a tie), then its best epoch, from the per-epoch
+    # combined fitness; the very weights saved at that epoch
+    f = fitness_by_epoch(run, '[mean]')
+    windows = [(0, 1), (2, 2)]
+    means = [np.mean([f[e] for e in range(a, b + 1)]) for a, b in windows]
+    a, b = windows[int(np.argmax(means))]
+    picks = [e for e in range(a, b + 1) if f[e] >= max(f[x] for x in range(a, b + 1)) - 1e-9]
+    pick = int(rows[-1][3])
+    assert pick in picks, (f, means, pick)
+    w = run / 'weights'
+    assert same_weights(w / 'best.pt', w / f'epoch_{pick:03d}.pt') and not (w / 'recent').exists()
     import torch
     assert torch.load(run / 'weights' / 'last.pt', map_location='cpu', weights_only=False)['epoch'] == -1  # stripped
 
@@ -190,3 +227,29 @@ def test_patience_early_stop_finishes_the_run(data):
     info = yaml.safe_load((run / 'run_info.yaml').read_text())
     assert info['sessions'][-1]['status'] == 'early-stopped' and info['sessions'][-1]['epochs_done'] < 4
     assert (run / 'data.yaml').exists() and (run / 'weights' / 'last.pt').exists()
+
+
+def test_val_labels_outside_the_model_classes(data, tmp_path):
+    """A val set labelled with more classes than the model (e.g. 6-class sensor val sets for a 1-class pretraining):
+    stopped before training, since those objects could never be detected and would silently lower mAP; with
+    --single-cls every class is one and it trains."""
+    import shutil
+    root, paths = data
+    six = tmp_path / 'six'
+    shutil.copytree(root / 'camB', six)
+    for f in (six / 'labels_upright').glob('*.txt'):  # classes 0-5 as in the sensor val sets
+        f.write_text(''.join(f'{i % 6} ' + ' '.join(ln.split()[1:]) + '\n'
+                             for i, ln in enumerate(f.read_text().splitlines())) + '5 0.5 0.5 0.1 0.1\n')
+    d = yaml.safe_load(paths['mixed'].read_text())
+    d.pop('weight_schedule')  # a 1-epoch run
+    d['train_sources'][1]['val'] = str(six / 'images')
+    p = tmp_path / 'six.yaml'
+    p.write_text(yaml.safe_dump(d))
+    cmd = [sys.executable, 'train.py', '--weights', '', '--cfg', 'cfg/training/yolov7-tiny.yaml', '--data', str(p),
+           '--hyp', 'data/hyp.scratch.tiny.yaml', '--epochs', '1', '--batch-size', '4', '--img-size', '160', '160',
+           '--device', 'cpu', '--workers', '0', '--project', str(tmp_path / 'runs'), '--name', 'six', '--exist-ok']
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, timeout=600)
+    assert r.returncode != 0 and 'val[camB]: label class 5 but the model has nc=1' in r.stdout + r.stderr
+    assert not (tmp_path / 'runs' / 'six' / 'weights' / 'last.pt').exists()  # before any training
+    r = subprocess.run(cmd + ['--single-cls'], capture_output=True, text=True, cwd=ROOT, timeout=600)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]

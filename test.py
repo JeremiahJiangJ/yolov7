@@ -11,7 +11,8 @@ import yaml
 from tqdm import tqdm
 
 from models.experimental import attempt_load
-from utils.datasets import create_dataloader, parse_resize, delete_label_caches_at_exit, DEFAULT_LABEL_FOLDER
+from utils.datasets import create_dataloader, parse_resize, delete_label_caches_at_exit, DEFAULT_LABEL_FOLDER, \
+    check_label_classes
 from utils.curated import is_curated
 from utils.mixed_data import MixedConfig, is_mixed, train_class_frames, create_val_dataloader
 from utils.general import coco80_to_coco91_class, check_dataset, check_file, check_img_size, check_requirements, \
@@ -120,6 +121,7 @@ def test(data,
                                            label_folder_name=label_folder, resize=resize,
                                            invert_border=border, invert_all=opt.invert,
                                            gray_prob=gray)[0]  # gray if to_gray is 1
+        check_label_classes(dataloader.dataset.labels, nc, f'{task} set')
 
     if v5_metric:
         print("Testing with YOLOv5 AP metric...")
