@@ -99,7 +99,8 @@ def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, 
         if not src.test:
             continue
         try:
-            loader = create_val_dataloader(src, imgsz, batch_size, gs, opt, hyp=hyp, workers=opt.workers,
+            loader = create_val_dataloader(src, imgsz, batch_size, gs, opt, hyp=hyp,
+                                           workers=opt.val_workers or opt.workers,
                                            prefix=colorstr(f'test[{src.name}]: '), kind='test')
             r = test.test(data_dict, batch_size=batch_size, imgsz=imgsz, model=model,
                           single_cls=opt.single_cls, dataloader=loader, save_dir=save_dir, verbose=False,
@@ -398,19 +399,26 @@ def train(hyp, opt, device, tb_writer=None):
             f'--rect / --quad batches are not multiples of the teacher stride {distiller.stride}'
 
     # Process 0
+    # validation batch size and workers (default: twice the training batch, as upstream, and --workers)
+    val_bs = opt.val_batch_size or batch_size * 2
+    val_workers = opt.val_workers or opt.workers
+    if rank in [-1, 0]:
+        logger.info(colorstr('validation: ') + f'batch size {val_bs}, {val_workers} workers per val loader' +
+                    (' (--val-batch-size / --val-workers)' if opt.val_batch_size or opt.val_workers else
+                     ' (defaults: twice --batch-size, --workers)'))
     source_val = []  # [(name, loader)] of sources with a val path that do not decide fitness: reported only
     fit_val, fit_val_policy = [], None  # val_policy: its sources' [(name, loader)], see policy_validation()
     if rank in [-1, 0]:
         if mixed:  # the target's val (or val_policy's sources) drives fitness / best.pt
             fit_names = [src.name for src in mixed.fitness_sources]
-            fit_val = [(src.name, create_val_dataloader(src, imgsz_test, batch_size * 2, gs, opt, hyp=hyp,
+            fit_val = [(src.name, create_val_dataloader(src, imgsz_test, val_bs, gs, opt, hyp=hyp,
                                                         cache=opt.cache_images and not opt.notest,
-                                                        world_size=opt.world_size, workers=opt.workers,
+                                                        world_size=opt.world_size, workers=val_workers,
                                                         prefix=colorstr(f'val[{src.name}]: ')))
                        for src in mixed.fitness_sources]
             testloader = fit_val[0][1]
-            source_val = [(src.name, create_val_dataloader(src, imgsz_test, batch_size * 2, gs, opt, hyp=hyp,
-                                                           world_size=opt.world_size, workers=opt.workers,
+            source_val = [(src.name, create_val_dataloader(src, imgsz_test, val_bs, gs, opt, hyp=hyp,
+                                                           world_size=opt.world_size, workers=val_workers,
                                                            prefix=colorstr(f'val[{src.name}]: ')))
                           for src in mixed.sources if src.name not in fit_names and src.val]
             if mixed.val_policy is not None:
@@ -425,9 +433,9 @@ def train(hyp, opt, device, tb_writer=None):
             else:
                 fit_val = []
         else:
-            testloader = create_dataloader(test_path, imgsz_test, batch_size * 2, gs, opt,  # testloader
+            testloader = create_dataloader(test_path, imgsz_test, val_bs, gs, opt,  # testloader
                                            hyp=hyp, cache=opt.cache_images and not opt.notest, rect=True, rank=-1,
-                                           world_size=opt.world_size, workers=opt.workers,
+                                           world_size=opt.world_size, workers=val_workers,
                                            pad=0.5, prefix=colorstr('val: '),
                                            cache_path=opt.test_cache_path, label_folder_name=opt.label_folder_name,
                                            seed=data_seed, resize=parse_resize(data_dict.get('resize', 'fit')),
@@ -697,7 +705,7 @@ def train(hyp, opt, device, tb_writer=None):
                 wandb_logger.current_epoch = epoch + 1
                 results, maps, area_results, fi_policy, policy_rows, policy_w = policy_validation(
                     fit_val_policy, fit_val, nc, opt,
-                    dict(data=data_dict, batch_size=batch_size * 2, imgsz=imgsz_test, model=ema.ema,
+                    dict(data=data_dict, batch_size=val_bs, imgsz=imgsz_test, model=ema.ema,
                          single_cls=opt.single_cls, save_dir=save_dir, verbose=nc < 50 and final_epoch, plots=False,
                          compute_loss=compute_loss, v5_metric=opt.v5_metric, area_int=opt.area_int,
                          class_frames=train_class_frames))
@@ -707,7 +715,7 @@ def train(hyp, opt, device, tb_writer=None):
             elif not opt.notest or final_epoch:  # Calculate mAP
                 wandb_logger.current_epoch = epoch + 1
                 results, maps, times, area_results = test.test(data_dict,
-                                                 batch_size=batch_size * 2,
+                                                 batch_size=val_bs,
                                                  imgsz=imgsz_test,
                                                  model=ema.ema,
                                                  single_cls=opt.single_cls,
@@ -726,7 +734,7 @@ def train(hyp, opt, device, tb_writer=None):
                 rows = [(n, r[:4], f'{f:.4g}') for n, r, f in policy_rows]  # val_policy sources: fitness each
                 for name, loader in source_val:
                     logger.info(colorstr(f'val[{name}]: ') + 'not used for fitness')
-                    r_src = test.test(data_dict, batch_size=batch_size * 2, imgsz=imgsz_test, model=ema.ema,
+                    r_src = test.test(data_dict, batch_size=val_bs, imgsz=imgsz_test, model=ema.ema,
                                       single_cls=opt.single_cls, dataloader=loader, save_dir=save_dir, verbose=False,
                                       plots=False, v5_metric=opt.v5_metric)[0]
                     rows.append((name, r_src[:4], '-'))
@@ -885,7 +893,7 @@ def train(hyp, opt, device, tb_writer=None):
         if opt.data.endswith('coco.yaml') and nc == 80:  # if COCO
             for m in (last, best) if best.exists() else (last):  # speed, mAP tests
                 results, _, _, _ = test.test(opt.data,
-                                          batch_size=batch_size * 2,
+                                          batch_size=val_bs,
                                           imgsz=imgsz_test,
                                           conf_thres=0.001,
                                           iou_thres=0.7,
@@ -913,7 +921,7 @@ def train(hyp, opt, device, tb_writer=None):
 
         # Final test (sources with test:): once, on the final model, reported in final_test.txt only
         if mixed and any(src.test for src in mixed.sources) and not opt.evolve:
-            final_test(mixed, data_dict, final, save_dir, imgsz_test, batch_size * 2, gs, opt, hyp, device)
+            final_test(mixed, data_dict, final, save_dir, imgsz_test, val_bs, gs, opt, hyp, device)
         if opt.bucket:
             os.system(f'gsutil cp {final} gs://{opt.bucket}/weights')  # upload
         if wandb_logger.wandb and not opt.evolve:  # Log the stripped model
@@ -995,6 +1003,13 @@ if __name__ == '__main__':
     parser.add_argument('--area-int', nargs='+', type=float, default=None,
                         help='object area cut points in px^2 of the original image for per-area val metrics, '
                              'i.e. 300 650 1250 -> <300, 300<=A<650, 650<=A<1250, >=1250')
+    parser.add_argument('--val-batch-size', type=int, default=0,
+                        help='validation (and final test) batch size; default 0: twice --batch-size, as upstream. '
+                             'GPU memory during validation scales with it: lower it when val uses far more than '
+                             'training (e.g. native-resolution val frames larger than the training crops)')
+    parser.add_argument('--val-workers', type=int, default=0,
+                        help='dataloader workers of each val loader; default 0: --workers. Each worker holds its '
+                             'own prefetched batches (host memory)')
     parser.add_argument('--fitness-smooth', type=int, default=0,
                         help='best.pt from the best window of N consecutive validated epochs (highest mean fitness), '
                              'its epoch with the highest fitness: a single lucky epoch cannot win (0: off). Windows '

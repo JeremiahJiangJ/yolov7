@@ -87,7 +87,9 @@ def test_val_policy_fitness_from_several_sources(data):
     d = {**base, 'val_policy': {'sources': ['camA', 'camB'], 'smooth': 2}}
     p = root / 'policy_smooth.yaml'
     p.write_text(yaml.safe_dump(d))
-    run, log = train(root, p, 'policy_smooth', '--close-mosaic', '1', epochs=3)
+    run, log = train(root, p, 'policy_smooth', '--close-mosaic', '1', '--val-batch-size', '3', '--val-workers', '1',
+                     epochs=3)
+    assert 'batch size 3, 1 workers per val loader' in log
     assert 'best.pt = the best epoch of the best window of 2 validated epochs' in log
     assert 'shorter than the window (2)' in log
     rows = [ln.split() for ln in (run / 'fitness_smooth.txt').read_text().splitlines()]
