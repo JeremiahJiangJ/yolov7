@@ -101,6 +101,7 @@ Also: [Behaviour changes without new flags](#behaviour-changes-without-new-flags
 | `--adam` | Adam | AdamW | decoupled weight decay |
 | `test.test()` | returns 3 values | returns 4: `(results, maps, times, area_results)` | per-area metrics; update scripts that unpack it |
 | `attempt_load` | failed on checkpoints whose weights require grad (`epoch_*.pt`) | works | fusion now runs under `torch.no_grad()` |
+| `jpeg_prob` (data yaml) | each frame as loaded, before the mosaic (this fork's earlier behaviour) | once on the final training sample; `jpeg_stage: image` restores the earlier behaviour | a mosaic loads 4-9 full frames: the per-frame JPEG made the CPU-bound dataloader about 50% slower per sample |
 | `--multi-scale` | crashed on Python >= 3.12 | works | `random.randrange` needs ints |
 | IoU helpers (`box_iou`, `wh_iou`, `box_giou`, `box_ciou`, `box_diou`), anchor areas | `.prod(2)` over broadcast (N, M, 2) tensors | `w * h` elementwise (`utils/general.py: wh_prod`), identical values | on GPUs newer than the PyTorch build's CUDA (e.g. B300, sm_103, with CUDA 12.8) these reductions are JIT-compiled by NVRTC, which rejects the architecture: validation crashed with `nvrtc: error: invalid value for --gpu-architecture` |
 
@@ -400,6 +401,7 @@ Per-source keys (most can also be set at the top level as the default for every 
 | `to_gray` | top-level, else 0 (off) | chance a training frame is converted to gray (3 equal channels), e.g. `1.0` for RGB frames supplementing IR. `1.0` also converts the source's val frames (section 12) |
 | `jpeg_prob` | top-level, else 0 (off) | chance a training frame is JPEG re-encoded, at a random quality in `jpeg_quality`, e.g. clean synthetic or open-source frames when the cameras compress theirs (section 12). Validation is never compressed |
 | `jpeg_quality` | top-level, else `[30, 95]` | `[low, high]`: the quality (1 worst - 100 best) is drawn uniformly from this range per frame; one number for a fixed quality |
+| `jpeg_stage` | top-level, else `sample` | `sample`: JPEG once on the final training sample; `image`: on each loaded frame before the mosaic (earlier behaviour, several times the CPU) (section 12) |
 | `sensor_profile` | none (off); per source only | a sensor's training profile (JSON from the annotation software), or a list of `{profile, weight, source_params}`: the sensor's measured blur, noise and JPEG on the final training samples, adding only what the source lacks (section 13). Not with `jpeg_prob` |
 | `profile_prob`, `profile_source_params`, `profile_steps`, `profile_jitter` | top-level, else 0.8, required, `[blur, noise, jpeg]`, `[0.75, 1.25]` | chance a sample gets the profile; the folder of calibrations from `tools/calibrate_curated.py`; the steps (also `tone`, `stripes`); the random strength factor range (section 13) |
 | `label_folder` | top-level, else `--label-folder-name` | label folder next to `images` |
@@ -875,6 +877,7 @@ the top-level keys too):
 | `to_gray` | 0 | chance a training frame is converted to gray (3 equal channels); `1.0` also converts the source's val frames |
 | `jpeg_prob` | 0 | chance a training frame is JPEG re-encoded (encoded and decoded again with OpenCV): blocking, ringing and colour bleeding |
 | `jpeg_quality` | `[30, 95]` | `[low, high]` quality range (1 worst - 100 best), a random integer quality per frame; one number for a fixed quality |
+| `jpeg_stage` | `sample` | where JPEG is applied. `sample`: once, on the final training sample (after mosaic, mixup, perspective, HSV and paste-in, like the sensor profile's JPEG step). `image`: on each image as it is loaded, before the mosaic (the behaviour before this key existed: a mosaic loads 4-9 full frames, so several times the CPU) |
 
 ```yaml
 train_sources:
@@ -899,16 +902,23 @@ train_sources:
 - Measure the border once per camera: the widest dark band on each side, rounded up a few pixels. A band left
   inverted becomes a bright frame edge the model can learn as a cue. The border is given in original pixels and
   scaled with `resize`.
-- All act per frame when it is loaded, before mosaic and the other augmentations, also during `--close-mosaic`: gray
-  first, then inversion, then JPEG (the order a camera works in: sensor, then encoder). The HSV augmentation keeps gray
-  frames gray.
-- JPEG is applied to the frame as loaded, i.e. at its native size with `resize: native`, at the resized size with
-  `fit` or a factor. Mosaic and zoom come after it, so artefacts are scaled with the frame, as when a compressed frame
-  is resized for the model.
+- Gray and inversion act per frame when it is loaded, before mosaic and the other augmentations, also during
+  `--close-mosaic`: gray first, then inversion. The HSV augmentation keeps gray frames gray.
+- JPEG, `jpeg_stage: sample` (default): once on the final training sample, after every other augmentation (the order
+  a camera works in: sensor, then encoder). Its 8 x 8 blocks lie on the grid the model sees, at the training scale
+  (with `resize: native` and no zoom, the frame's own scale). The chance and quality are per sample; a mosaic's cells
+  are compressed together.
+- JPEG, `jpeg_stage: image`: on each frame as loaded, i.e. at its native size with `resize: native`, at the resized
+  size with `fit` or a factor, before mosaic and zoom, so artefacts are scaled with the frame
+  as when a compressed frame is resized for the model. The chance and quality are drawn per frame (a mosaic mixes
+  compressed and clean cells). Most of the work is wasted: a mosaic loads 4 (or 9) full frames and keeps about a
+  quarter of each. Measured on 1280 x 1024 frames, 43 ms per sample without JPEG: 65 ms with `image`, no measurable
+  cost with `sample`. With the dataloader CPU-bound this shows as a more intermittent GPU. Kept to compare against the
+  earlier runs.
 - Use it to match training data to how the deployed cameras deliver frames: set it on clean sources (synthetic,
   lossless or high-quality open-source data) and pick `jpeg_quality` around what the cameras or video link produce.
   On sources that are already compressed, recompressing adds little, so leave it off there.
-- Cost: an encode and decode per affected frame, about 2 ms at 640 x 640, 5 ms at 1024 x 1024 and 19 ms at
+- Cost: an encode and decode per affected frame or sample, about 2 ms at 640 x 640, 5 ms at 1024 x 1024 and 19 ms at
   1920 x 1920 per CPU core.
 - Validation sees the frames as recorded (gray when `to_gray: 1`). `test.py --invert` tests the other polarity: every
   val frame inverted inside its border (the border must be set). Run `test.py` with and without `--invert` to check
@@ -916,13 +926,15 @@ train_sources:
 - Inversion is meant for IR; on a grayed RGB source it gives "negative" images that look like neither polarity, so
   leave it off there unless an experiment shows it helps.
 - The start-up log shows each source's settings (`to_gray ..., px_inversion_prob ... (border ...)`, `jpeg_prob ...,
-  jpeg_quality [..]`).
+  jpeg_quality [..], jpeg_stage ...`).
 
 **Implementation.**
 - `utils/datasets.py: load_image` (the one place every training path loads a frame: mosaic, native-scale crops,
   mixup, paste-in, close-mosaic) converts to gray, then inverts, on a copy, so RAM-cached images stay as recorded.
-  `_load_image` is the former body; image caching uses it. It then JPEG-compresses with `jpeg_compress` (OpenCV
-  `imencode` / `imdecode`); `parse_jpeg` validates `jpeg_prob` and `jpeg_quality` (also at start-up, per source).
+  `_load_image` is the former body; image caching uses it. With `jpeg_stage: image` it then JPEG-compresses with
+  `jpeg_compress` (OpenCV `imencode` / `imdecode`); with `sample`, `LoadImagesAndLabels.__getitem__` does, as the last
+  training step. `parse_jpeg` validates `jpeg_prob` and `jpeg_quality`, `parse_jpeg_stage` the stage (also at
+  start-up, per source).
 - `invert_region` scales the border from original pixels to the loaded size (`resize: fit` or a factor).
   `parse_inversion` validates probability and border; `MixedConfig` calls it at start-up so a bad source fails before
   any data is loaded.
@@ -1124,7 +1136,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 
 | File | Checks |
 |---|---|
-| `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling; `val_policy:` parsing and errors, `combine` (mean / geomean / min), pooled metrics led by the large val set; fitness smoothing windows (a lone spike loses to a good stretch, no window across the `--close-mosaic` switch, the short close-mosaic window, fewer epochs than the window, resume state) |
+| `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling; `val_policy:` parsing and errors, `combine` (mean / geomean / min), pooled metrics led by the large val set; fitness smoothing windows (a lone spike loses to a good stretch, no window across the `--close-mosaic` switch, the short close-mosaic window, fewer epochs than the window, resume state); JPEG settings per source (`jpeg_stage` default and per-source override, bad values refused), `jpeg_stage: image` compresses each loaded frame, `sample` only the final sample, exactly once |
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; concurrent label caches; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder; missing label folder / files |
 | `tests/test_propose_weights.py` | reference weights, `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
 | `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target; `tools/pretile_curated.py` (dry run, which windows are tiled by how fast each format decodes: JPEG, uncompressed, slow, 16-bit / palette / CMYK; one-channel tiles of grayscale images; resume) and `tile_cache:` (WebP: the same pixels as the original window; JPEG, the default: within a few grey levels; really read from the tile, labels unchanged, a changed window is a miss) |

@@ -233,7 +233,12 @@ def test_jpeg_settings_per_source_with_top_level_default(sources):
     d['train_sources'][2].update(jpeg_quality=50)
     cfg = MixedConfig(d)
     assert [(s.jpeg_prob, s.jpeg_quality) for s in cfg.sources] == [(0.3, (30, 95)), (1.0, (20, 40)), (0.3, (50, 50))]
-    for bad in ({'jpeg_prob': 1.5}, {'jpeg_quality': [60, 40]}, {'jpeg_quality': [0, 40]}, {'jpeg_quality': [1, 2, 3]}):
+    assert [s.jpeg_stage for s in cfg.sources] == ['sample'] * 3  # default: once on the final sample
+    d = mixed_yaml(sources, jpeg_prob=0.3, jpeg_stage='image')
+    d['train_sources'][1].update(jpeg_stage='Sample')
+    assert [s.jpeg_stage for s in MixedConfig(d).sources] == ['image', 'sample', 'image']
+    for bad in ({'jpeg_prob': 1.5}, {'jpeg_quality': [60, 40]}, {'jpeg_quality': [0, 40]}, {'jpeg_quality': [1, 2, 3]},
+                {'jpeg_stage': 'mosaic'}):
         d = mixed_yaml(sources)
         d['train_sources'][1].update(bad)
         with pytest.raises(AssertionError, match='train_sources "B": jpeg_'):
@@ -241,16 +246,27 @@ def test_jpeg_settings_per_source_with_top_level_default(sources):
 
 
 def test_jpeg_compression_only_in_training_and_only_where_set(sources, hyp):
+    import random
     from utils.datasets import LoadImagesAndLabels, jpeg_compress, load_image
     plain = LoadImagesAndLabels(sources['A'], 640, 4, augment=True, hyp=hyp, resize='native')
-    jpeg = LoadImagesAndLabels(sources['A'], 640, 4, augment=True, hyp=hyp, resize='native', jpeg_prob=1.0,
-                               jpeg_quality=[10, 10])
+    kw = dict(augment=True, hyp=hyp, resize='native', jpeg_prob=1.0, jpeg_quality=[10, 10])
+    per_image = LoadImagesAndLabels(sources['A'], 640, 4, jpeg_stage='image', **kw)
+    per_sample = LoadImagesAndLabels(sources['A'], 640, 4, **kw)  # the default stage
     val = LoadImagesAndLabels(sources['A'], 640, 4, augment=False, hyp=hyp, resize='native', jpeg_prob=1.0)
-    a, b, c = load_image(plain, 0)[0], load_image(jpeg, 0)[0], load_image(val, 0)[0]
+    a, b, c = load_image(plain, 0)[0], load_image(per_image, 0)[0], load_image(val, 0)[0]
     assert np.array_equal(a, c)  # validation never compressed
     assert b.shape == a.shape and b.dtype == np.uint8 and not np.array_equal(a, b)
-    assert np.array_equal(b, jpeg_compress(a, 10))  # quality 10, exactly the re-encoded frame
+    assert np.array_equal(b, jpeg_compress(a, 10))  # jpeg_stage image: quality 10, exactly the re-encoded frame
     assert np.abs(jpeg_compress(a, 95).astype(int) - a).mean() < np.abs(b.astype(int) - a).mean()
+    # jpeg_stage sample: loaded images untouched, the final training sample (after mosaic etc.) compressed once
+    assert np.array_equal(load_image(per_sample, 0)[0], a)
+
+    def sample(d):
+        random.seed(3)
+        np.random.seed(3)
+        return d[0][0].numpy().transpose(1, 2, 0)[:, :, ::-1]  # CHW RGB -> HWC BGR
+    clean, comp = sample(plain), sample(per_sample)
+    assert np.array_equal(comp, jpeg_compress(np.ascontiguousarray(clean), 10))
 
 
 # ----------------------------------------------------------------------------------------------------------------------

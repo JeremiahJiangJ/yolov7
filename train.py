@@ -393,6 +393,7 @@ def train(hyp, opt, device, tb_writer=None):
                                                 gray_prob=data_dict.get('to_gray', 0.0),
                                                 jpeg_prob=data_dict.get('jpeg_prob', 0.0),
                                                 jpeg_quality=data_dict.get('jpeg_quality'),
+                                                jpeg_stage=data_dict.get('jpeg_stage', 'sample'),
                                                 sensor_profile=parse_sensor(data_dict, 'train'))
         data_signature = None
     mlc = np.concatenate(dataset.labels, 0)[:, 0].max()  # max label class

@@ -38,6 +38,7 @@ label_folder: labels    # /dir/images/x.jpg -> /dir/<label_folder>/x.txt
 # to_gray: 1.0                   # chance a training frame is converted to gray (section 12)
 # jpeg_prob: 0.5                 # chance a training frame is JPEG re-encoded (section 12)
 # jpeg_quality: [30, 95]         # quality range drawn per frame (1 worst - 100 best); one number for a fixed quality
+# jpeg_stage: sample             # sample (default): once on the final training sample; image: each frame before mosaic
 # px_inversion_prob: 0.5         # IR: chance a training frame is inverted; needs inversion_border (section 12)
 # inversion_border: {top: 0, bottom: 0, left: 0, right: 0}   # border px left un-inverted (original frame)
 # Sensor-profile augmentation (section 13): defaults for the sources that set sensor_profile (set that per source)

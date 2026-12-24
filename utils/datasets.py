@@ -111,7 +111,7 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
                       rank=-1, world_size=1, workers=8, image_weights=False, quad=False, prefix='', cache_path=None,
                       label_folder_name=DEFAULT_LABEL_FOLDER, seed=None, resize='fit', fg_crop_prob=0.5,
                       mosaic_max_cells=6, invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0,
-                      jpeg_prob=0.0, jpeg_quality=None, sensor_profile=None):
+                      jpeg_prob=0.0, jpeg_quality=None, sensor_profile=None, jpeg_stage='sample'):
     # seed: if not None, seed the sampler, dataloader generator and workers for reproducible data loading
     # Make sure only the first process in DDP process the dataset first, and the following others can use the cache
     with torch_distributed_zero_first(rank):
@@ -136,6 +136,7 @@ def create_dataloader(path, imgsz, batch_size, stride, opt, hyp=None, augment=Fa
                                       gray_prob=gray_prob,
                                       jpeg_prob=jpeg_prob,
                                       jpeg_quality=jpeg_quality,
+                                      jpeg_stage=jpeg_stage,
                                       sensor_profile=sensor_profile)
     dataloader = build_dataloader(dataset, batch_size, rank=rank, world_size=world_size, workers=workers,
                                   image_weights=image_weights, quad=quad, seed=seed)
@@ -484,6 +485,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                  cache_images=False, single_cls=False, stride=32, pad=0.0, prefix='', cache_path=None,
                  label_folder_name=DEFAULT_LABEL_FOLDER, resize='fit', fg_crop_prob=0.5, mosaic_max_cells=6,
                  invert_prob=0.0, invert_border=None, invert_all=False, gray_prob=0.0, jpeg_prob=0.0, jpeg_quality=None,
+                 jpeg_stage='sample',
                  sensor_profile=None):
         self.img_size = img_size
         self.label_folder_name = label_folder_name
@@ -504,13 +506,17 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         self.gray_prob = float(gray_prob or 0)
         assert 0 <= self.gray_prob <= 1, f'to_gray must be in [0, 1], got {gray_prob}'
         # JPEG compression: re-encode training frames with probability jpeg_prob at a random quality in jpeg_quality
-        # (see parse_jpeg()); training only
+        # (see parse_jpeg()); training only. jpeg_stage 'sample': once, on the final training sample (after mosaic,
+        # mixup, perspective, HSV, paste-in); 'image': each loaded image before the mosaic (up to 4-9 full frames per
+        # sample: several times the CPU)
         self.jpeg_prob, self.jpeg_quality = parse_jpeg(jpeg_prob, jpeg_quality)
+        self.jpeg_stage = parse_jpeg_stage(jpeg_stage)
         if augment and (self.gray_prob or self.invert_prob):
             logger.info(f'{prefix}to_gray {self.gray_prob:g}, px_inversion_prob {self.invert_prob:g}'
                         f' (border top, bottom, left, right: {self.invert_border})')
         if augment and self.jpeg_prob:
-            logger.info(f'{prefix}jpeg_prob {self.jpeg_prob:g}, jpeg_quality {list(self.jpeg_quality)}')
+            logger.info(f'{prefix}jpeg_prob {self.jpeg_prob:g}, jpeg_quality {list(self.jpeg_quality)}, '
+                        f'jpeg_stage {self.jpeg_stage}')
         # Sensor-profile augmentation (utils/sensor_profile.py, README section 13): a SensorSpec, bound to the items
         # below; training only. Its JPEG step replaces jpeg_prob (both would compress twice)
         assert sensor_profile is None or not self.jpeg_prob, \
@@ -874,6 +880,9 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
             # Sensor profile: last, on the final image (its blur, noise and JPEG live on the sensor's pixel grid)
             if meta is not None:
                 img = self.sensor.apply(img, meta.mask, meta.total_scale())
+            # JPEG (jpeg_stage 'sample'): once, on the final image, like the sensor profile's JPEG step
+            if self.jpeg_prob and self.jpeg_stage == 'sample' and random.random() < self.jpeg_prob:
+                img = jpeg_compress(img, random.randint(*self.jpeg_quality))
 
         nL = len(labels)  # number of labels
         row = self.stats_row()
@@ -969,7 +978,7 @@ def load_image(self, index):
             (self.augment and getattr(self, 'invert_prob', 0) > 0 and random.random() < self.invert_prob):
         img = invert_region(img, self.invert_border, hw0)
     p = getattr(self, 'jpeg_prob', 0)
-    if self.augment and p > 0 and random.random() < p:
+    if self.augment and p > 0 and getattr(self, 'jpeg_stage', 'sample') == 'image' and random.random() < p:
         img = jpeg_compress(img, random.randint(*self.jpeg_quality))
     return img, hw0, hw
 
@@ -983,6 +992,15 @@ def jpeg_compress(img, quality):
 
 
 JPEG_QUALITY = (30, 95)  # default jpeg_quality range
+JPEG_STAGES = ('sample', 'image')
+
+
+def parse_jpeg_stage(stage):
+    """jpeg_stage: 'sample' (default: once on the final training sample) or 'image' (each loaded image, before the
+    mosaic: the behaviour before jpeg_stage existed)."""
+    stage = str(stage or 'sample').strip().lower()
+    assert stage in JPEG_STAGES, f'jpeg_stage must be one of {JPEG_STAGES}, got {stage!r}'
+    return stage
 
 
 def parse_jpeg(prob, quality=None):

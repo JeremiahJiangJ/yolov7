@@ -139,7 +139,7 @@ def parse_source(s, name='curated', with_test=False):
     final test after training, test.py --task test), (train, val, test)."""
     extra = {'name', 'weight', 'target', 'val', 'test', 'resize', 'fg_crop_prob', 'mosaic_max_cells',
              'repeat_factor_threshold', 'px_inversion_prob', 'inversion_border', 'to_gray', 'jpeg_prob',
-             'jpeg_quality', 'cache_images', 'simulated', 'share', 'share_final', *SENSOR_KEYS}
+             'jpeg_quality', 'jpeg_stage', 'cache_images', 'simulated', 'share', 'share_final', *SENSOR_KEYS}
     unknown = set(s) - SOURCE_KEYS - extra
     assert not unknown, f'curated source "{name}": unknown keys {sorted(unknown)} (curated sources take ' \
                         f'{sorted(SOURCE_KEYS)} and {sorted(extra)})'
