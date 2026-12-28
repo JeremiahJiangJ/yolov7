@@ -145,6 +145,13 @@ def main():
     parser.add_argument('--img-size', type=int, default=640, help='training --img-size (frames per sample)')
     parser.add_argument('--hyp', default='data/hyp.scratch.tiny.yaml',
                         help='training hyp yaml (mosaic, mixup, paste-in: frames and objects per sample)')
+    parser.add_argument('--train-cache-path', default=None,
+                        help='when measuring: label caches where train.py --train-cache-path puts them '
+                             '(default: next to the labels), so a kept cache is the one training reads')
+    parser.add_argument('--keep-cache', action='store_true',
+                        help='when measuring (--balance-by objects or --measure): keep the label caches it '
+                             'builds (default: delete them on exit, as train.py does), e.g. for train.py '
+                             '--keep-cache to reuse')
     parser.add_argument('--measure', type=int, default=None,
                         help=f'samples built per source to measure objects per sample (default: {MEASURE_DEFAULT} '
                              f'with --balance-by objects, else not measured)')
@@ -294,7 +301,9 @@ def main():
         fps = np.asarray(header_frames_per_sample(cfg, files, hyp, opt.img_size), dtype=float)
         if measure:
             print(f'measuring objects per sample on {measure} samples per source ...')
-            ops = np.asarray([m[0] for m in measure_sources(measure_datasets(cfg, hyp, opt.img_size), measure)])
+            datasets = measure_datasets(cfg, hyp, opt.img_size, keep_cache=opt.keep_cache,
+                                        train_cache_path=opt.train_cache_path)
+            ops = np.asarray([m[0] for m in measure_sources(datasets, measure)])
             empty = [nm for nm, x in zip(names, ops) if x <= 0]
             if opt.balance_by == 'objects' and empty:
                 sys.exit(f'error: --balance-by objects: no objects in the measured samples of {empty} (e.g. background '

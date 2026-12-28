@@ -21,7 +21,8 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 import utils.general  # noqa: F401 (import order: utils.general before utils.metrics)
-from utils.datasets import DEFAULT_LABEL_FOLDER, LoadImagesAndLabels, _load_image, exif_size, img2label_paths
+from utils.datasets import DEFAULT_LABEL_FOLDER, LoadImagesAndLabels, _load_image, delete_label_caches_at_exit, \
+    exif_size, img2label_paths
 from utils.general import xywhn2xyxy
 from utils.mixed_data import MixedConfig, measure_datasets
 from utils.sensor_profile import parse_sensor
@@ -40,6 +41,12 @@ def main():
     parser.add_argument('--n', type=int, default=16, help='augmented samples to build around the image')
     parser.add_argument('--fg-crop-prob', type=float, default=None, help='override fg_crop_prob (e.g. 1)')
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--train-cache-path', default=None,
+                        help='label caches where train.py --train-cache-path puts them (default: next to the '
+                             'labels), so a kept cache is the one training reads')
+    parser.add_argument('--keep-cache', action='store_true',
+                        help='keep the label caches it builds (default: delete them on exit, as train.py does), '
+                             'e.g. for train.py --keep-cache to reuse')
     parser.add_argument('--out', default='runs/inspect', help='output folder')
     opt = parser.parse_args()
 
@@ -49,10 +56,14 @@ def main():
         hyp = yaml.safe_load(f)
     if data.get('train_sources'):
         cfg = MixedConfig(copy.deepcopy(data))
-        datasets = measure_datasets(cfg, hyp, opt.img_size)
+        datasets = measure_datasets(cfg, hyp, opt.img_size, keep_cache=opt.keep_cache,
+                                    train_cache_path=opt.train_cache_path)
         names = [s.name for s in cfg.sources]
     else:
+        if not opt.keep_cache:
+            delete_label_caches_at_exit()
         datasets = [LoadImagesAndLabels(data['train'], opt.img_size, 16, augment=True, hyp=hyp,
+                                        cache_path=opt.train_cache_path,
                                         label_folder_name=opt.label_folder_name,
                                         sensor_profile=parse_sensor(data, 'train'))]
         names = ['train']

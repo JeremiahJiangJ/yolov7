@@ -190,7 +190,15 @@ folder's cache.
 Per-source `cache_path:` / `val_cache_path:` in a multi-source yaml override the flags.
 
 **Caches are deleted when the run ends**, finished or stopped (error, Ctrl+C, SIGTERM / SIGHUP from a scheduler), so
-every run reads the current label files; `--keep-cache` keeps them (also for `test.py`).
+every run reads the current label files; `--keep-cache` keeps them (also for `test.py`, and for the tools that build
+the training datasets: `tools/propose_weights.py` when it measures objects, `python -m utils.mixed_data --measure`,
+`tools/inspect_sample.py`). These tools also take `--train-cache-path`, so a kept cache is where `train.py` with the
+same flag looks for it; `train.py` still deletes it at the end unless it also has `--keep-cache`.
+
+Where caches go without a flag (upstream's rule): beside the label folder, named after it. Images in
+`/data/camA/images/train` with labels in `/data/camA/labels/train` give `/data/camA/labels/train.cache`; a `.txt`
+image list `/data/camA/train.txt` gives `/data/camA/train.cache`; a pooled list of folders adds `_pooled_<hash>`.
+Curated sources (`type: curated`) write no label cache.
 
 **Implementation (`utils/datasets.py`).**
 - `LoadImagesAndLabels`: cache path resolution (file, or directory + `labels_<hash of image paths>.cache`); pooled
@@ -571,7 +579,8 @@ frames loaded and of the objects can differ a lot from it (the data plan shows a
   sample) get more weight.
 - `samples`: the shares are sample shares (compute), whatever the frame sizes.
 - `objects`: shares of the objects, i.e. of the supervision. Objects per sample are measured on `--measure` built
-  samples per source (256 by default; reads labels, slower).
+  samples per source (256 by default; reads labels, slower). The label caches this builds are deleted on exit;
+  `--keep-cache` keeps them for the training run (with `--train-cache-path` as you will pass to `train.py`).
 
 Weights are percentages to 0.1, summing to 100 (rounding never lifts a capped source above its cap). It prints each
 source's weight and its shares of the samples, frames loaded (and objects, with `--measure`) over the
@@ -1141,7 +1150,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 |---|---|
 | `tests/test_mixed_loader.py` | the training loader as `train.py` builds it: samples per source match the weights every epoch, linear / step schedules, mosaic / mixup / paste-in partners stay within the source, every visible object keeps its label, frames used equally often, same batches with 0 or 2 workers and after resume, `--close-mosaic` rebuild, proportional sampling, `epoch_size` (total / target / source / int), DDP ranks, repeat-factor sampling; `val_policy:` parsing and errors, `combine` (mean / geomean / min), pooled metrics led by the large val set; fitness smoothing windows (a lone spike loses to a good stretch, no window across the `--close-mosaic` switch, the short close-mosaic window, fewer epochs than the window, resume state); JPEG settings per source (`jpeg_stage` default and per-source override, bad values refused), `jpeg_stage: image` compresses each loaded frame, `sample` only the final sample, exactly once |
 | `tests/test_labels.py` | `class_audit.py --by-source` scale spread; a failed cache write leaves the old cache intact; caches deleted at exit and on SIGTERM, not by an exiting worker; native and fit samples (mosaic, crop, zoom, mixup, paste-in) keep every visible label, and every label box is on an object; `fg_crop_prob`; mosaics mixing polygon and box labels; polygon -> box; pooled folders; label cache rebuilt for changed labels or another label folder (one shared cache file, label files of the same size); missing label folder / files |
-| `tests/test_propose_weights.py` | generalist shares (simulated share fixed, sqrt of frames, small sources held at `--max-repeat`), `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
+| `tests/test_propose_weights.py` | label caches of a measuring run deleted on exit, kept with `--keep-cache`; generalist shares (simulated share fixed, sqrt of frames, small sources held at `--max-repeat`), `--max-repeat` caps after rounding, `--sim-final`, finetune / specialist, errors, auto target, frames balancing against the frames per sample training uses, the written yaml accepted by training; per-source `share:` / `share_final:` (generalist, finetune, specialist, errors); curated sources' counts and fingerprints |
 | `tests/test_curated.py` | curated sources on a synthetic `curated_dataset/` (parquet index and annotations): variants, budgets, modality, datasets / domains, `query:`; labels (vehicles only, the 50% in-window rule across tile edges, valid regions, `vehicle_class`), samples with ignore regions skipped; every vehicle labelled in the frames as loaded; val spec (`eval_variant`, fixed `max_samples` subset); fingerprint check; config errors; in the mixed training loader (shares, labels through mosaic) and as a val loader; as the target; `tools/pretile_curated.py` (dry run, which windows are tiled by how fast each format decodes: JPEG, uncompressed, slow, 16-bit / palette / CMYK; one-channel tiles of grayscale images; resume) and `tile_cache:` (WebP: the same pixels as the original window; JPEG, the default: within a few grey levels; really read from the tile, labels unchanged, a changed window is a miss) |
 | `tests/test_sensor_profile.py` | sensor-profile augmentation: in the mixed loader, every sample of the profiled source gets the sensor's noise and no other source does; the tone step follows the sensor's lightness; config errors; the region mask matches the canvas through the native, `fit` 4- and 9-tile mosaics and follows rotation / zoom; padding untouched; training only; `profile_prob` 0 / 1 with mixup; seeded samples identical; curated per-dataset calibrations with a missing one logged and skipped; the mixed loader keeps every label; `tools/calibrate_curated.py` writes and resumes; fixed-image cases shared with the annotation software, formats 1 and 3 (exact hash with the same OpenCV / NumPy, statistics within tolerance otherwise); start-up warnings for stale calibrations and profiles |
 | `tests/test_sensor_real_frames.py` | sensor-profile augmentation on real footage (`tests/data/real_frames`, CC BY 3.0, credits there): calibration fills the scales from the law, the blur plan's regression value, and `apply` brings the source's detail curve to the sensor's at s 0.5 and 1 |

@@ -126,6 +126,31 @@ def test_balance_by_frames_hits_the_requested_shares(sources, tmp_path):
     assert np.allclose(loaded[:2] / loaded[:2].sum(), sq / sq.sum(), atol=0.01)
 
 
+def test_measuring_keeps_label_caches_only_with_keep_cache(tmp_path):
+    """--balance-by objects builds the sources' datasets: their label caches go on exit as after training, unless
+    --keep-cache (then train.py --keep-cache with the same cache paths reads them instead of scanning again)."""
+    from conftest import make_source
+    data = {'nc': 1, 'names': ['o'], 'resize': 'native', 'train_sources': [
+        {'name': n, 'path': make_source(tmp_path, n, (320, 320), (60, 60, 60), 6, seed=i), **({'val': '/x'} if i == 0
+                                                                                              else {})}
+        for i, n in enumerate(('A', 'B'))]}
+    p = tmp_path / 'd.yaml'
+    p.write_text(yaml.safe_dump(data))
+    caches = lambda: sorted(tmp_path.rglob('*.cache'))  # noqa: E731
+    for keep in (False, True):
+        r = propose(p, '--purpose', 'generalist', '--epochs', '10', '--balance-by', 'objects', '--measure', '4',
+                    *(['--keep-cache'] if keep else []))
+        assert 'measuring objects per sample' in r.stdout
+        assert len(caches()) == (2 if keep else 0), (keep, caches())
+    # --train-cache-path: the caches are where train.py --train-cache-path puts them (<dir>/<source>.train.cache)
+    for c in caches():
+        c.unlink()
+    propose(p, '--purpose', 'generalist', '--epochs', '10', '--balance-by', 'objects', '--measure', '4', '--keep-cache',
+            '--train-cache-path', str(tmp_path / 'cc'))
+    assert sorted(x.name for x in caches()) == ['A.train.cache', 'B.train.cache']
+    assert all(x.parent == tmp_path / 'cc' for x in caches())
+
+
 @pytest.fixture
 def share_yaml(tmp_path):
     def make(**shares):

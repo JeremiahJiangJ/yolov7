@@ -769,14 +769,17 @@ def header_frames_per_sample(cfg, files, hyp, img_size):
     return ips
 
 
-def measure_datasets(cfg, hyp, img_size):
+def measure_datasets(cfg, hyp, img_size, keep_cache=False, train_cache_path=None):
     """The sources' training datasets as training builds them, for measure_sources() (scans labels; label caches are
-    deleted on exit)."""
+    deleted on exit unless keep_cache). train_cache_path: as train.py --train-cache-path, so the caches are the ones
+    training uses."""
     from utils.datasets import LoadImagesAndLabels, delete_label_caches_at_exit
-    delete_label_caches_at_exit()
+    if not keep_cache:
+        delete_label_caches_at_exit()
     datasets = [source_dataset(src, 'train', img_size, 16, augment=True, hyp=hyp, prefix=f'[{src.name}] ',
                                resize=src.resize, fg_crop_prob=src.fg_crop_prob,
-                               mosaic_max_cells=src.mosaic_max_cells, cache_path=src.cache_path,
+                               mosaic_max_cells=src.mosaic_max_cells,
+                               cache_path=src.cache_path or source_cache_path(train_cache_path, src.name, 'train'),
                                invert_prob=src.px_inversion_prob, invert_border=src.inversion_border,
                                gray_prob=src.to_gray, jpeg_prob=src.jpeg_prob, jpeg_quality=src.jpeg_quality,
                                jpeg_stage=src.jpeg_stage, sensor_profile=src.sensor)
@@ -856,6 +859,12 @@ if __name__ == '__main__':
     parser.add_argument('--hyp', default='data/hyp.scratch.tiny.yaml', help='hyp yaml (mosaic, mixup, paste_in)')
     parser.add_argument('--img-size', type=int, default=640, help='training --img-size')
     parser.add_argument('--close-mosaic', type=int, default=0, help='training --close-mosaic')
+    parser.add_argument('--train-cache-path', default=None,
+                        help='with --measure: label caches where train.py --train-cache-path puts them '
+                             '(default: next to the labels), so a kept cache is the one training reads')
+    parser.add_argument('--keep-cache', action='store_true',
+                        help='with --measure: keep the label caches it builds (default: delete them on exit, '
+                             'as train.py does), e.g. for train.py --keep-cache to reuse')
     parser.add_argument('--measure', type=int, default=0,
                         help='also measure objects per sample on this many sample batches per source (reads labels)')
     opt = parser.parse_args()
@@ -879,8 +888,9 @@ if __name__ == '__main__':
         print(f'weight schedule ({schedule.mode}): ' + '; '.join(
             f'epoch {e}: ' + ', '.join(f'{n} {x:.0%}' for n, x in zip(cfg.names, w)) for e, w in schedule.points))
     objects = None
-    if opt.measure:  # build the datasets (scans labels; caches are deleted on exit) and measure objects per sample
-        datasets = measure_datasets(cfg, hyp, opt.img_size)
+    if opt.measure:  # build the datasets (scans labels; caches deleted on exit unless --keep-cache), measure objects
+        datasets = measure_datasets(cfg, hyp, opt.img_size, keep_cache=opt.keep_cache,
+                                    train_cache_path=opt.train_cache_path)
         objects = measure_sources(datasets, opt.measure)
     print(sampler.plan(opt.epochs, ips, opt.close_mosaic, objects))
     if not opt.measure:
