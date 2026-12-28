@@ -73,6 +73,10 @@ def test_train_mixed_then_test(data):
     assert len((run / 'results.txt').read_text().splitlines()) == 3
     assert (run / 'data_plan.txt').exists() and 'source_results.txt' in {p.name for p in run.iterdir()}
     assert 'Closing mosaic' in log and 'mixed sources from epoch' in log
+    # plots of the final model, drawn when the run ends (the last files written; the PR / F1 curves need at least one
+    # true positive, which this tiny model does not have), none left half-moved
+    assert (run / 'confusion_matrix.png').exists() and (run / 'test_batch0_pred.jpg').exists()
+    assert 'curves: ' in log and not (run / '.curves_tmp').exists() and not (run / 'plots').exists()
     # bookkeeping: the data yaml as used, per-epoch timings, the session summary
     saved = (run / 'data.yaml').read_text()
     assert saved.startswith(f'# copy of {paths["mixed"].resolve()}') and saved.split('\n', 1)[1] == \
@@ -120,6 +124,9 @@ def test_val_policy_fitness_from_several_sources(data):
             assert len(set(fg.values())) > 1, fg  # epochs that differ, or any epoch would pass
             assert same_weights(run / 'weights' / 'best.pt', run / 'weights' / f'epoch_{best_e:03d}.pt'), fg
         assert len((run / 'results.txt').read_text().splitlines()) == (3 if combine == 'geomean' else 1)
+        # final-model plots: one folder per fitness source
+        assert all((run / 'plots' / n / 'confusion_matrix.png').exists() for n in ('camA', 'camB'))
+        assert not (run / '.curves_tmp').exists()
     # fitness smoothing (val_policy smooth: 2) with --close-mosaic 1: windows 0-1 and the close-mosaic epoch 2 alone
     d = {**base, 'val_policy': {'sources': ['camA', 'camB'], 'smooth': 2}}
     p = root / 'policy_smooth.yaml'
@@ -227,6 +234,7 @@ def test_patience_early_stop_finishes_the_run(data):
     info = yaml.safe_load((run / 'run_info.yaml').read_text())
     assert info['sessions'][-1]['status'] == 'early-stopped' and info['sessions'][-1]['epochs_done'] < 4
     assert (run / 'data.yaml').exists() and (run / 'weights' / 'last.pt').exists()
+    assert (run / 'confusion_matrix.png').exists()  # plots of best.pt even though the final epoch never came
 
 
 def test_val_labels_outside_the_model_classes(data, tmp_path):
@@ -253,3 +261,34 @@ def test_val_labels_outside_the_model_classes(data, tmp_path):
     assert not (tmp_path / 'runs' / 'six' / 'weights' / 'last.pt').exists()  # before any training
     r = subprocess.run(cmd + ['--single-cls'], capture_output=True, text=True, cwd=ROOT, timeout=600)
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+
+
+def test_best_curves_pooled_and_written_last(tmp_path, monkeypatch):
+    """best_curves(): with val_policy, per-source plots and the run folder's curves over all fitness sources'
+    detections together; everything moved into place with PR_curve.png last (it marks a finished run)."""
+    import os
+    import types
+    sys.path.insert(0, str(ROOT))
+    import train as T
+    from utils.metrics import ap_per_class
+    rng = np.random.default_rng(0)
+
+    def fake_test(data, save_dir, stats_out, plots, **kw):  # detections with true positives
+        assert plots
+        (save_dir / 'confusion_matrix.png').write_bytes(b'png')
+        n = 50
+        tp = np.repeat((rng.random((n, 1)) < 0.7), 10, 1)
+        stats = [tp, rng.random(n), np.zeros(n), np.zeros(40), np.ones(n), np.ones(40)]
+        ap_per_class(*stats[:4], plot=True, save_dir=save_dir, names={0: 'o'})  # as test.test draws its curves
+        stats_out.append(stats)
+    moved = []
+    real_replace = os.replace
+    monkeypatch.setattr(T.test, 'test', fake_test)
+    monkeypatch.setattr(T, 'attempt_load', lambda *a, **k: types.SimpleNamespace(names=['o']))
+    monkeypatch.setattr(T.os, 'replace', lambda a, b: moved.append(str(b)) or real_replace(a, b))
+    opt = types.SimpleNamespace(single_cls=False, v5_metric=False)
+    T.best_curves([('camA', None), ('camB', None)], None, {}, 'best.pt', tmp_path, 160, 4, opt, 'cpu')
+    assert all((tmp_path / 'plots' / n / f).exists() for n in ('camA', 'camB')
+               for f in ('PR_curve.png', 'F1_curve.png', 'confusion_matrix.png'))
+    assert (tmp_path / 'PR_curve.png').exists() and (tmp_path / 'F1_curve.png').exists()  # pooled
+    assert moved[-1] == str(tmp_path / 'PR_curve.png') and not (tmp_path / '.curves_tmp').exists()

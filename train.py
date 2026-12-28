@@ -81,6 +81,51 @@ def policy_validation(policy, fit_val, nc, opt, test_kwargs):
     return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
 
 
+def best_curves(fit_val, testloader, data_dict, weights, save_dir, imgsz, batch_size, opt, device, wandb_logger=None):
+    """The last thing a run writes: PR / F1 / P / R curves, confusion matrix and val batch images of the final model
+    (best.pt, else last.pt), after it is stripped and the final test is done, so their presence means the run's
+    weights are final. One val pass per val set. Without val_policy: in the run folder, on the val set that decides
+    fitness. With val_policy: plots/<source>/ per fitness source, and the run folder's curves over those sources'
+    detections together (pooled). Drawn in a temporary folder and moved into place with PR_curve.png last. A failure
+    is logged, never raised: the run itself is complete."""
+    import traceback
+    from utils.metrics import ap_per_class
+    tmp = save_dir / '.curves_tmp'
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        model = attempt_load(weights, map_location=device)
+        names = model.names if isinstance(model.names, dict) else dict(enumerate(model.names))
+        stats = []
+        for name, loader in fit_val or [(None, testloader)]:
+            d = tmp / 'plots' / name if name else tmp
+            d.mkdir(parents=True, exist_ok=True)
+            test.test(data_dict, batch_size=batch_size, imgsz=imgsz, model=model, single_cls=opt.single_cls,
+                      dataloader=loader, save_dir=d, verbose=False, plots=True, v5_metric=opt.v5_metric,
+                      stats_out=stats)
+        if fit_val:  # the run folder: every fitness source's detections together
+            pooled = [np.concatenate(x, 0) for x in zip(*[s for s in stats if len(s)])]
+            if pooled and pooled[0].any():
+                ap_per_class(*pooled[:4], plot=True, v5_metric=opt.v5_metric, save_dir=tmp, names=names)
+        files = sorted(p for p in tmp.rglob('*') if p.is_file())
+        files.sort(key=lambda p: p == tmp / 'PR_curve.png')  # PR_curve.png last: its presence means all are there
+        for f in files:
+            dst = save_dir / f.relative_to(tmp)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(f, dst)
+        shutil.rmtree(tmp, ignore_errors=True)
+        logger.info(colorstr('curves: ') + f'PR / F1 / P / R curves and confusion matrix of {weights} in {save_dir}' +
+                    (' (all fitness val sets together) and ' + ', '.join(str(save_dir / 'plots' / n) for n, _ in fit_val)
+                     if fit_val else ''))
+        if wandb_logger is not None and wandb_logger.wandb:
+            imgs = [save_dir / f'{x}.png' for x in ('PR_curve', 'F1_curve', 'P_curve', 'R_curve', 'confusion_matrix')]
+            wandb_logger.log({'Curves (best.pt)': [wandb_logger.wandb.Image(str(f), caption=f.name)
+                                                   for f in imgs if f.exists()]})
+    except Exception as e:  # noqa: BLE001 (a failed plot must not fail a finished run)
+        logger.warning(f'curves of {weights} failed (the run itself is complete): {e}\n{traceback.format_exc()}')
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def final_test(mixed, data_dict, weights, save_dir, imgsz, batch_size, gs, opt, hyp, device):
     """After training: test `weights` (best.pt, else last.pt) on every source's test: set and write final_test.txt.
     Reporting only: never fitness, results.txt or best.pt. Each source is tested on its own; a failure is logged
@@ -739,7 +784,7 @@ def train(hyp, opt, device, tb_writer=None):
                                                  dataloader=testloader,
                                                  save_dir=save_dir,
                                                  verbose=nc < 50 and final_epoch,
-                                                 plots=plots and final_epoch,
+                                                 plots=False,  # drawn on best.pt when the run ends: best_curves()
                                                  wandb_logger=wandb_logger,
                                                  compute_loss=compute_loss,
                                                  is_coco=is_coco,
@@ -942,6 +987,10 @@ def train(hyp, opt, device, tb_writer=None):
         # Final test (sources with test:): once, on the final model, reported in final_test.txt only
         if mixed and any(src.test for src in mixed.sources) and not opt.evolve:
             final_test(mixed, data_dict, final, save_dir, imgsz_test, val_bs, gs, opt, hyp, device)
+        # Curves of the final model: written last, so they mean the run is done (see best_curves())
+        if plots:
+            best_curves(fit_val, testloader, data_dict, final, save_dir, imgsz_test, val_bs, opt, device,
+                        wandb_logger)
         if opt.bucket:
             os.system(f'gsutil cp {final} gs://{opt.bucket}/weights')  # upload
         if wandb_logger.wandb and not opt.evolve:  # Log the stripped model
