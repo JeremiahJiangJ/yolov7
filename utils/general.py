@@ -153,24 +153,51 @@ def check_file(file):
         return files[0]  # return file
 
 
+def dataset_paths(data):
+    """(where, path) of every dataset path a data yaml names: train / val / test, and with train_sources each source's
+    path / val / test (curated: root, tile_cache). Curated val / test specs (true or a dict) are not paths."""
+    out = []
+
+    def add(where, v):
+        for x in (v if isinstance(v, (list, tuple)) else [v]):
+            if isinstance(x, (str, Path)) and str(x):
+                out.append((where, str(x)))
+    srcs = data.get('train_sources') or []
+    if not srcs:
+        for k in ('train', 'val', 'test'):
+            add(k, data.get(k))
+    for i, src in enumerate(srcs):
+        if not isinstance(src, dict):
+            continue
+        name = src.get('name', f'train_sources[{i}]')
+        keys = ('root', 'tile_cache') if src.get('type') == 'curated' else ('path', 'val', 'test')
+        for k in keys:
+            add(f'source {name}: {k}', src.get(k))
+    return out
+
+
 def check_dataset(dict):
-    # Download dataset if not found locally
+    """Every dataset path the data yaml names must exist (upstream checked val only, and did not say which path was
+    missing). A stock yaml with download: runs it when val is missing."""
     val, s = dict.get('val'), dict.get('download')
-    if val and len(val):
-        val = [Path(x).resolve() for x in (val if isinstance(val, list) else [val])]  # val path
-        if not all(x.exists() for x in val):
-            print('\nWARNING: Dataset not found, nonexistent paths: %s' % [str(x) for x in val if not x.exists()])
-            if s and len(s):  # download script
-                print('Downloading %s ...' % s)
-                if s.startswith('http') and s.endswith('.zip'):  # URL
-                    f = Path(s).name  # filename
-                    torch.hub.download_url_to_file(s, f)
-                    r = os.system('unzip -q %s -d ../ && rm %s' % (f, f))  # unzip
-                else:  # bash script
-                    r = os.system(s)
-                print('Dataset autodownload %s\n' % ('success' if r == 0 else 'failure'))  # analyze return value
-            else:
-                raise Exception('Dataset not found.')
+    missing = [(w, p) for w, p in dataset_paths(dict) if not Path(p).exists()]
+    if not missing:
+        return
+    if s and len(s) and not dict.get('train_sources') and val and \
+            any(w == 'val' for w, _ in missing):  # download script (stock yamls such as coco.yaml)
+        print('\nWARNING: Dataset not found, nonexistent paths: %s' % [p for _, p in missing])
+        print('Downloading %s ...' % s)
+        if s.startswith('http') and s.endswith('.zip'):  # URL
+            f = Path(s).name  # filename
+            torch.hub.download_url_to_file(s, f)
+            r = os.system('unzip -q %s -d ../ && rm %s' % (f, f))  # unzip
+        else:  # bash script
+            r = os.system(s)
+        print('Dataset autodownload %s\n' % ('success' if r == 0 else 'failure'))  # analyze return value
+        return
+    rel = any(not Path(p).is_absolute() for _, p in missing)
+    raise FileNotFoundError('Dataset not found: ' + '; '.join(f'{w}: {p}' for w, p in missing) +
+                            (f' (relative paths are relative to the current folder {Path.cwd()})' if rel else ''))
 
 
 def make_divisible(x, divisor):

@@ -358,3 +358,20 @@ def test_fitness_smoother_windows():
     assert policy_cfg({'sources': ['A'], 'smooth': 5}).val_policy.smooth == 5
     with pytest.raises(AssertionError, match='smooth is a window'):
         policy_cfg({'sources': ['A'], 'smooth': 1})
+
+
+def test_check_dataset_names_every_missing_path(tmp_path):
+    """'Dataset not found' says which source and key point where (upstream: val only, no path in the error)."""
+    from utils.general import check_dataset
+    ok = str(tmp_path)
+    check_dataset({'train': ok, 'val': ok})
+    with pytest.raises(FileNotFoundError, match=r'train: /no/train; val: /no/val'):
+        check_dataset({'train': '/no/train', 'val': [ok, '/no/val']})
+    data = {'val': ok, 'train_sources': [
+        {'name': 'camA', 'path': ok, 'val': '/no/camA_val', 'test': ok},
+        {'name': 'open', 'type': 'curated', 'root': '/no/curated', 'val': True, 'tile_cache': ok}]}
+    with pytest.raises(FileNotFoundError) as e:
+        check_dataset(data)
+    assert str(e.value) == 'Dataset not found: source camA: val: /no/camA_val; source open: root: /no/curated'
+    with pytest.raises(FileNotFoundError, match='relative to the current folder'):
+        check_dataset({'train': ok, 'val': 'no/such/val'})
