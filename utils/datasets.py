@@ -39,6 +39,7 @@ from utils.sensor_profile import Meta, PAD_ID
 help_url = 'https://github.com/ultralytics/yolov5/wiki/Train-Custom-Data'
 _label_cache_files = set()  # label caches read or written by this process, see delete_label_caches_at_exit()
 DEFAULT_LABEL_FOLDER = 'labels_upright'  # folder holding labels, next to the 'images' folder
+LABEL_CACHE_VERSION = 0.2  # 0.2: duplicate label lines removed instead of the image dropped
 img_formats = ['bmp', 'jpg', 'jpeg', 'png', 'tif', 'tiff', 'dng', 'webp', 'mpo']  # acceptable image suffixes
 vid_formats = ['mov', 'avi', 'mp4', 'mpg', 'mpeg', 'm4v', 'wmv', 'mkv']  # acceptable video suffixes
 logger = logging.getLogger(__name__)
@@ -660,8 +661,11 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         _label_cache_files.add(Path(cache_path).resolve())
         if cache_path.is_file():
             cache, exists = torch_load(cache_path), True  # load
-            cached_files = set(cache) - {'hash', 'results', 'version', 'label_folder'}
-            if cache.get('label_folder', label_folder_name) != label_folder_name:  # built from other labels
+            cached_files = set(cache) - {'hash', 'results', 'version', 'label_folder', 'duplicates'}
+            if cache.get('version') != LABEL_CACHE_VERSION:  # older rules (e.g. images with duplicate labels dropped)
+                logging.info(f'{prefix}Cache {cache_path} is from an older version, re-caching')
+                cache, exists = self.cache_labels(cache_path, prefix), False  # re-cache
+            elif cache.get('label_folder', label_folder_name) != label_folder_name:  # built from other labels
                 logging.info(f"{prefix}Cache {cache_path} was built from '{cache['label_folder']}' labels, "
                              f"re-caching for '{label_folder_name}'")
                 cache, exists = self.cache_labels(cache_path, prefix), False  # re-cache
@@ -678,9 +682,13 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
 
         # Display cache
         nf, nm, ne, nc, n = cache.pop('results')  # found, missing, empty, corrupted, total
+        nd = cache.pop('duplicates', (0, 0))  # (duplicate lines removed, files with any)
         if exists:
             d = f"Scanning '{cache_path}' images and labels... {nf} found, {nm} missing, {ne} empty, {nc} corrupted"
             tqdm(None, desc=prefix + d, total=n, initial=n)  # display cache results
+        if nd[0]:
+            logging.warning(f'{prefix}{nd[0]} duplicate label lines removed in {nd[1]} label files (the images are '
+                            f'kept; listed when the cache was built)')
         if nf == 0:  # usually the wrong label folder
             raise FileNotFoundError(
                 f"{prefix}No label files found for {n} images: looked for e.g. {self.label_files[0]} (label folder "
@@ -735,7 +743,8 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
     def cache_labels(self, path=Path('./labels.cache'), prefix=''):
         # Cache dataset labels, check images and read shapes
         x = {}  # dict
-        nm, nf, ne, nc = 0, 0, 0, 0  # number missing, found, empty, duplicate
+        nm, nf, ne, nc = 0, 0, 0, 0  # number missing, found, empty, corrupted
+        nd = [0, 0]  # duplicate label lines removed, files with any
         pbar = tqdm(zip(self.img_files, self.label_files), desc='Scanning images', total=len(self.img_files))
         for i, (im_file, lb_file) in enumerate(pbar):
             try:
@@ -761,7 +770,15 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                         assert l.shape[1] == 5, 'labels require 5 columns each'
                         assert (l >= 0).all(), 'negative labels'
                         assert (l[:, 1:] <= 1).all(), 'non-normalized or out of bounds coordinate labels'
-                        assert np.unique(l, axis=0).shape[0] == l.shape[0], 'duplicate labels'
+                        _, keep = np.unique(l, axis=0, return_index=True)
+                        if len(keep) < len(l):  # a repeated line: drop the copies, keep the image (upstream dropped
+                            keep = np.sort(keep)  # the whole image and all its other labels)
+                            print(f'{prefix}WARNING: {lb_file}: {len(l) - len(keep)} duplicate label lines removed')
+                            nd[0] += len(l) - len(keep)
+                            nd[1] += 1
+                            l = l[keep]
+                            if segments:
+                                segments = [segments[j] for j in keep]
                     else:
                         ne += 1  # label empty
                         l = np.zeros((0, 5), dtype=np.float32)
@@ -782,7 +799,8 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
 
         x['hash'] = get_hash(self.label_files + self.img_files)
         x['results'] = nf, nm, ne, nc, i + 1
-        x['version'] = 0.1  # cache version
+        x['version'] = LABEL_CACHE_VERSION
+        x['duplicates'] = tuple(nd)
         x['label_folder'] = self.label_folder_name
         path.parent.mkdir(parents=True, exist_ok=True)
         # save for next time, atomically: runs started together on the same labels (seeds, propose_weights.py) may

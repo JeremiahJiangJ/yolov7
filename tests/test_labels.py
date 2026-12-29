@@ -223,3 +223,24 @@ def test_class_audit_by_source_shows_scale_consistency(tmp_path):
     assert float(rows['camB'][3]) == float(rows['camB'][4]) == 20.0  # a 640 px camera is not resized
     spread = [l.split() for l in out.splitlines() if l.split()[:1] == ['spread']][0]
     assert spread[1] == '1.00x' and spread[2] == '2.00x'
+
+
+def test_duplicate_label_lines_are_removed_not_the_image(tmp_path):
+    """A repeated label line used to drop the whole image and all its labels (upstream); now only the copy goes.
+    A cache built by the old rule (image left out) is rebuilt."""
+    import torch
+    from pathlib import Path
+    src = make_source(tmp_path, 'd', (320, 240), (60, 60, 60), 3, objects=3)
+    lab = sorted((Path(src).parent / LABELS).glob('*.txt'))[0]
+    lines = lab.read_text().splitlines()
+    lab.write_text('\n'.join(lines + [lines[1], lines[1]]) + '\n')  # one box written three times
+    ds = LoadImagesAndLabels(src, 320, 4)
+    assert len(ds) == 3 and [len(l) for l in ds.labels] == [3, 3, 3]
+    i = [Path(f).stem for f in ds.img_files].index(lab.stem)
+    want = np.array(sorted(tuple(map(float, x.split())) for x in lines))
+    assert np.allclose(np.array(sorted(map(tuple, ds.labels[i].tolist()))), want, atol=1e-6)
+    c = torch.load(ds.cache_file, weights_only=False)  # as the old rule left it: the image missing, old version
+    c.pop(ds.img_files[i]), c.pop('duplicates')
+    c['version'] = 0.1
+    torch.save(c, ds.cache_file)
+    assert len(LoadImagesAndLabels(src, 320, 4)) == 3
