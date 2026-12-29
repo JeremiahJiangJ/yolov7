@@ -177,10 +177,15 @@ def dataset_paths(data):
 
 
 def check_dataset(dict):
-    """Every dataset path the data yaml names must exist (upstream checked val only, and did not say which path was
-    missing). A stock yaml with download: runs it when val is missing."""
+    """Every train / val path the data yaml names must exist (upstream checked val only, and did not say which path was
+    missing); a missing test: path is a warning. A stock yaml with download: runs it when val is missing."""
     val, s = dict.get('val'), dict.get('download')
     missing = [(w, p) for w, p in dataset_paths(dict) if not Path(p).exists()]
+    tests = [(w, p) for w, p in missing if w.split(': ')[-1] == 'test']  # reporting only: the final test logs them
+    missing = [x for x in missing if x not in tests]
+    if tests:
+        print('WARNING: test set not found (the final test will report it as FAILED; training is not affected): ' +
+              '; '.join(f'{w}: {p}' for w, p in tests))
     if not missing:
         return
     if s and len(s) and not dict.get('train_sources') and val and \

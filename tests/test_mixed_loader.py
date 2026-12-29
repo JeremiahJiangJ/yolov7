@@ -368,7 +368,7 @@ def test_check_dataset_names_every_missing_path(tmp_path):
     with pytest.raises(FileNotFoundError, match=r'train: /no/train; val: /no/val'):
         check_dataset({'train': '/no/train', 'val': [ok, '/no/val']})
     data = {'val': ok, 'train_sources': [
-        {'name': 'camA', 'path': ok, 'val': '/no/camA_val', 'test': ok},
+        {'name': 'camA', 'path': ok, 'val': '/no/camA_val', 'test': '/no/test'},  # test: a warning only
         {'name': 'open', 'type': 'curated', 'root': '/no/curated', 'val': True, 'tile_cache': ok}]}
     with pytest.raises(FileNotFoundError) as e:
         check_dataset(data)
