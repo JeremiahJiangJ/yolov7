@@ -244,3 +244,20 @@ def test_duplicate_label_lines_are_removed_not_the_image(tmp_path):
     c['version'] = 0.1
     torch.save(c, ds.cache_file)
     assert len(LoadImagesAndLabels(src, 320, 4)) == 3
+
+
+def test_cache_is_rebuilt_after_a_same_size_label_edit(tmp_path):
+    """Labels are fingerprinted by content: an edit that keeps every file's size (a class id changed, two label files
+    swapped) rebuilds the cache. Upstream compared the sum of file sizes and kept the stale labels."""
+    from pathlib import Path
+    src = make_source(tmp_path, 's', (320, 240), (60, 60, 60), 3, objects=2)
+    labs = sorted((Path(src).parent / LABELS).glob('*.txt'))
+    assert {int(c) for l in LoadImagesAndLabels(src, 320, 4).labels for c in l[:, 0]} == {0}
+    labs[0].write_text(labs[0].read_text().replace('0 ', '1 ', 1))  # same size, class 0 -> 1
+    a, b = labs[1].read_text(), labs[2].read_text()
+    labs[1].write_text(b), labs[2].write_text(a)  # swapped: same sizes, same total
+    ds = LoadImagesAndLabels(src, 320, 4)
+    by_stem = {Path(f).stem: l for f, l in zip(ds.img_files, ds.labels)}
+    assert by_stem[labs[0].stem][0, 0] == 1
+    lines = lambda t: np.array([list(map(float, x.split())) for x in t.splitlines()])  # noqa: E731
+    assert np.allclose(by_stem[labs[1].stem], lines(b), atol=1e-6)

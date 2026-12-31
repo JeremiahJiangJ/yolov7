@@ -39,7 +39,7 @@ from utils.sensor_profile import Meta, PAD_ID
 help_url = 'https://github.com/ultralytics/yolov5/wiki/Train-Custom-Data'
 _label_cache_files = set()  # label caches read or written by this process, see delete_label_caches_at_exit()
 DEFAULT_LABEL_FOLDER = 'labels_upright'  # folder holding labels, next to the 'images' folder
-LABEL_CACHE_VERSION = 0.2  # 0.2: duplicate label lines removed instead of the image dropped
+LABEL_CACHE_VERSION = 0.3  # 0.2: duplicate label lines removed, not the image; 0.3: content hash of the labels
 img_formats = ['bmp', 'jpg', 'jpeg', 'png', 'tif', 'tiff', 'dng', 'webp', 'mpo']  # acceptable image suffixes
 vid_formats = ['mov', 'avi', 'mp4', 'mpg', 'mpeg', 'm4v', 'wmv', 'mkv']  # acceptable video suffixes
 logger = logging.getLogger(__name__)
@@ -50,9 +50,24 @@ for orientation in ExifTags.TAGS.keys():
         break
 
 
-def get_hash(files):
-    # Returns a single hash value of a list of files
-    return sum(os.path.getsize(f) for f in files if os.path.isfile(f))
+def get_hash(label_files, img_files):
+    """Fingerprint of a dataset's label and image files, for label-cache validity. Labels by content (any edit, even
+    one that keeps the file size, such as a class id 1 -> 2, or two files swapped), images by path, size and
+    modification time (reading every image would cost as much as the scan the cache saves). Missing files count."""
+    h = hashlib.md5()
+    for f in label_files:
+        try:
+            with open(f, 'rb') as fh:
+                h.update(f.encode() + b'\0' + hashlib.md5(fh.read()).digest())
+        except OSError:  # missing label: background
+            h.update(f.encode() + b'\0-')
+    for f in img_files:
+        try:
+            st = os.stat(f)
+            h.update(f'{f}\0{st.st_size}\0{st.st_mtime_ns}'.encode())
+        except OSError:
+            h.update(f.encode() + b'\0-')
+    return h.hexdigest()
 
 
 def exif_size(img):
@@ -673,7 +688,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
                 # built for a different image set (corrupt images are left out of a cache, hence <=)
                 logging.info(f'{prefix}Cache {cache_path} does not match the images, re-caching')
                 cache, exists = self.cache_labels(cache_path, prefix), False  # re-cache
-            elif cache.get('hash') != get_hash(self.label_files + self.img_files):  # label or image file sizes changed
+            elif cache.get('hash') != get_hash(self.label_files, self.img_files):  # labels edited, images replaced
                 # e.g. a cache left by a killed run, from before labels were added or edited
                 logging.info(f'{prefix}Cache {cache_path} does not match the label / image files, re-caching')
                 cache, exists = self.cache_labels(cache_path, prefix), False  # re-cache
@@ -797,7 +812,7 @@ class LoadImagesAndLabels(Dataset):  # for training/testing
         if nf == 0:
             print(f'{prefix}WARNING: No labels found in {path}. See {help_url}')
 
-        x['hash'] = get_hash(self.label_files + self.img_files)
+        x['hash'] = get_hash(self.label_files, self.img_files)
         x['results'] = nf, nm, ne, nc, i + 1
         x['version'] = LABEL_CACHE_VERSION
         x['duplicates'] = tuple(nd)
