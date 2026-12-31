@@ -382,3 +382,36 @@ def test_warmup_lr_first_transition_last(data, tmp_path):
     assert 'raised to the warmup_min_iters floor' in log
     lr = logged_lrs(legacy)
     assert lr[1][2] == pytest.approx((3 * nb - 1) / 1000 * lr0 * lf(2), rel=1e-5)  # still warming up: 11 of 1000
+
+
+def test_effective_weight_decay():
+    """H2: upstream's scaling by default (batch 128, accumulate 1: 0.05 -> 0.10), the same with the explicit legacy
+    keys, fixed when asked. Global batch 16 / 64 accumulate to 64, so the scaling only shows above 64."""
+    sys.path.insert(0, str(ROOT))
+    from train import effective_weight_decay as e
+    acc = lambda b: max(round(64 / b), 1)  # noqa: E731 (train.py's accumulation)
+    for b, want in ((16, 0.05), (64, 0.05), (128, 0.10), (256, 0.20)):
+        old = 0.05
+        old *= b * acc(b) / 64  # upstream's expression
+        assert e({'weight_decay': 0.05}, b, acc(b))[0] == old == pytest.approx(want)
+        assert e({'weight_decay': 0.05, 'weight_decay_scaling': 'effective_batch',
+                  'weight_decay_reference_batch': 64}, b, acc(b))[0] == old
+        assert e({'weight_decay': 0.05, 'weight_decay_scaling': 'fixed'}, b, acc(b))[0] == 0.05
+    assert e({'weight_decay': 0.05, 'weight_decay_reference_batch': 128}, 128, 1)[0] == 0.05
+    with pytest.raises(AssertionError, match='weight_decay_scaling'):
+        e({'weight_decay': 0.05, 'weight_decay_scaling': 'linear'}, 128, 1)
+
+
+def test_weight_decay_scaling_in_the_optimizer(data, tmp_path):
+    """The decayed group's weight decay in the optimizer: fixed, and effective_batch with another reference batch
+    (batch 4 accumulates 16 to 64: x 2 with reference 32); the other groups stay at 0."""
+    import torch
+    root, paths = data
+    hyp = yaml.safe_load((ROOT / 'data' / 'hyp.scratch.adamw.yaml').read_text())
+    for name, extra, want in (('wd_fixed', {'weight_decay_scaling': 'fixed'}, 0.05),
+                              ('wd_ref32', {'weight_decay_reference_batch': 32}, 0.10)):
+        hp = tmp_path / f'{name}.yaml'
+        hp.write_text(yaml.safe_dump({**hyp, **extra}))
+        run, _ = train(root, paths['plain'], name, '--adam', '--save-period', '1', epochs=1, hyp=hp)
+        g = torch.load(run / 'weights' / 'epoch_000.pt', map_location='cpu', weights_only=False)['optimizer']
+        assert [x['weight_decay'] for x in g['param_groups']] == [0.0, pytest.approx(want), 0.0], name

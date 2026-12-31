@@ -81,6 +81,22 @@ def policy_validation(policy, fit_val, nc, opt, test_kwargs):
     return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
 
 
+def effective_weight_decay(hyp, total_batch_size, accumulate):
+    """(weight decay of the decayed group, log line). hyp weight_decay_scaling: effective_batch (default, upstream):
+    weight_decay x global batch x accumulation / weight_decay_reference_batch (default 64, upstream's nominal batch);
+    fixed: weight_decay as given. Biases and BatchNorm weights are never decayed."""
+    mode = hyp.get('weight_decay_scaling', 'effective_batch')
+    assert mode in ('effective_batch', 'fixed'), f'weight_decay_scaling must be effective_batch or fixed, got {mode!r}'
+    base = hyp['weight_decay']
+    if mode == 'fixed':
+        return base, f'weight decay {base:g} (weight_decay_scaling: fixed) on conv / linear weights; biases, BN: 0'
+    ref = hyp.get('weight_decay_reference_batch', 64)
+    assert ref > 0, f'weight_decay_reference_batch must be > 0, got {ref}'
+    wd = base * (total_batch_size * accumulate / ref)  # (the same float operations as upstream)
+    return wd, (f'Scaled weight_decay = {wd} (weight_decay {base:g} x batch {total_batch_size} x accumulate '
+                f'{accumulate} / {ref}) on conv / linear weights; biases, BN: 0')
+
+
 def warmup_iterations(hyp, nb, epochs):
     """Warmup length in loader iterations (batches; with accumulation, optimizer updates are fewer). Upstream:
     max(round(warmup_epochs x batches per epoch), 1000). hyp keys, both optional: warmup_min_iters (default 1000,
@@ -325,8 +341,8 @@ def train(hyp, opt, device, tb_writer=None):
     # Optimizer
     nbs = 64  # nominal batch size
     accumulate = max(round(nbs / total_batch_size), 1)  # accumulate loss before optimizing
-    hyp['weight_decay'] *= total_batch_size * accumulate / nbs  # scale weight_decay
-    logger.info(f"Scaled weight_decay = {hyp['weight_decay']}")
+    hyp['weight_decay'], wd_msg = effective_weight_decay(hyp, total_batch_size, accumulate)  # scale weight_decay
+    logger.info(wd_msg)
 
     pg0, pg1, pg2 = [], [], []  # optimizer parameter groups
     for k, v in model.named_modules():
