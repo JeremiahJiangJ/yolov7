@@ -2,6 +2,7 @@
 # box loss) and with a plain yaml (P2 model, Wise-IoU v3, slide loss), test.py on the result, and seeded
 # reproducibility. Tiny data and image size: this checks that everything runs and is wired together, not accuracy.
 
+import os
 import subprocess
 import sys
 
@@ -492,3 +493,90 @@ def test_patience_after_window_in_training(data):
     _, log = train(root, paths['plain'], 'pat_win', '--fitness-smooth', '3', '--patience', '2',
                    '--patience-after-window', epochs=8)
     assert 'Early stopping at epoch 4' in log
+
+
+SCRIPTED = """
+import json, os, runpy, sys
+import numpy as np
+import test
+scores, crash, per, calls = json.loads(os.environ['SCORES']), int(os.environ['CRASH']), int(os.environ['PER']), [0]
+def fake(*a, **k):  # validation n (of `per` an epoch, fitness first): fitness scores[n // per] (mAP@.5 = mAP@.5:.95);
+    n = calls[0]    # epoch `crash`'s first one dies (the OOM killer)
+    calls[0] += 1
+    if n == crash * per:
+        os._exit(137)
+    v = scores[n // per] if n // per < len(scores) else 0.0
+    return (v, v, v, v, 0.0, 0.0, 0.0), np.zeros(1), (0.0, 0.0, 0.0), []
+test.test = fake
+sys.argv = json.loads(os.environ['ARGV'])
+runpy.run_path('train.py', run_name='__main__')
+"""
+
+
+def run_scripted(argv, scores, crash=-1, per=1):
+    import json
+    env = {**os.environ, 'SCORES': json.dumps(scores), 'CRASH': str(crash), 'PER': str(per),
+           'ARGV': json.dumps(['train.py', *argv])}
+    r = subprocess.run([sys.executable, '-c', SCRIPTED], capture_output=True, text=True, cwd=ROOT, env=env,
+                       timeout=1200)
+    return r.returncode, r.stdout + r.stderr
+
+
+def picked(log):
+    import re
+    m = re.findall(r'best\.pt = epoch (\d+) \(fitness', log)
+    return int(m[-1]) if m else None
+
+
+@pytest.mark.parametrize('crash_epoch, scores, want, yml', [(2, [0.1, 0.5, 0.9, 0.1], 2, 'plain'),  # middle epoch
+                                                            (3, [0.1, 0.1, 0.1, 0.9], 3, 'plain'),  # final epoch
+                                                            (1, [0.1, 0.9, 0.1, 0.1], 1, 'mixed')])  # mixed sampler
+def test_recover_validation_after_a_crash_during_validation(data, crash_epoch, scores, want, yml):
+    """Killed while validating epoch e (smoothing 2, 4 epochs; scores where e's result decides the best window):
+    plain --resume loses e's validation and best.pt comes from another window; --resume --recover-validation
+    validates e once (no training), so the fitness history, the windows and best.pt match the uninterrupted run;
+    resuming again neither repeats nor adds anything. A checkpoint without the record resumes as usual."""
+    import shutil
+    import torch
+    root, paths = data
+    args = lambda name: ['--weights', '', '--cfg', 'cfg/training/yolov7-tiny.yaml', '--data', str(paths[yml]),  # noqa: E731
+                         '--hyp', 'data/hyp.scratch.tiny.yaml', '--epochs', '4', '--batch-size', '4', '--img-size',
+                         '160', '160', '--device', 'cpu', '--workers', '0', '--project', str(root / 'runs'), '--name',
+                         name, '--exist-ok', '--seed', '0', '--fitness-smooth', '2']
+    per = 2 if yml == 'mixed' else 1  # (mixed: camB's val set is also validated, for monitoring)
+    code, log = run_scripted(args(f'rv_ref{crash_epoch}{yml}'), scores, per=per)
+    assert code == 0 and picked(log) == want, log[-2000:]
+    ref = root / 'runs' / f'rv_ref{crash_epoch}{yml}'
+    runs = {}
+    for mode in ('plain', 'recover', 'old_ckpt'):
+        name = f'rv_{mode}{crash_epoch}{yml}'
+        code, log = run_scripted(args(name), scores, crash=crash_epoch, per=per)
+        assert code == 137
+        run = root / 'runs' / name
+        last = run / 'weights' / 'last.pt'
+        ck = torch.load(last, map_location='cpu', weights_only=False)
+        assert ck['epoch'] == crash_epoch and ck['val_pending'] is True and ck['pending_train']['s']
+        if mode == 'old_ckpt':  # as saved before the option existed
+            del ck['val_pending'], ck['pending_train']
+            torch.save(ck, last)
+        resume = ['train.py', '--resume', str(last)] + (['--recover-validation'] if mode != 'plain' else [])
+        code, log = run_scripted(resume[1:], scores[crash_epoch:] if mode == 'recover' else scores[crash_epoch + 1:],
+                                 per=per)
+        assert code == 0, log[-3000:]
+        runs[mode] = (run, log)
+    run, log = runs['recover']
+    assert 'validating it now' in log and picked(log) == want
+    col = lambda r: [ln.split()[-5] for ln in (r / 'results.txt').read_text().splitlines()]  # noqa: E731 (mAP@.5)
+    assert col(run) == col(ref) and len(col(run)) == 4  # every epoch validated once, with the same fitness
+    assert (run / 'fitness_smooth.txt').read_text() == (ref / 'fitness_smooth.txt').read_text()
+    for mode in ('plain', 'old_ckpt'):
+        r, lg = runs[mode]
+        assert picked(lg) != want and len(col(r)) == 3, mode  # the lost validation: another window wins
+    assert 'does not record whether its validation finished' in runs['old_ckpt'][1]
+    if yml == 'mixed':  # after the replayed epoch the sampler draws what the uninterrupted run drew
+        usage = lambda r: (r / 'data_usage.txt').read_text().split('epoch ')  # noqa: E731
+        after = [b for b in usage(run) if b.startswith(f'{crash_epoch + 1}/')]
+        assert after and after == [b for b in usage(ref) if b.startswith(f'{crash_epoch + 1}/')]
+    code, log = run_scripted(['--resume', str(run / 'weights' / 'last.pt'), '--recover-validation'], [])
+    assert code == 0 and 'this run already finished' in log
+    shutil.rmtree(root / 'runs' / f'rv_ref{crash_epoch}{yml}', ignore_errors=True)

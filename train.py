@@ -445,6 +445,7 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Resume
     start_epoch, best_fitness = 0, 0.0
+    replay_epoch, pending = None, None  # --recover-validation: an epoch trained but not validated, see below
     ckpt_data_signature = None
     smooth_state = None  # FitnessSmoother state of a resumed run
     if pretrained and not opt.resume and ckpt.get('optimizer') is not None:  # a mid-run checkpoint as --weights
@@ -479,6 +480,16 @@ def train(hyp, opt, device, tb_writer=None):
         start_epoch = ckpt['epoch'] + 1
         if opt.resume:
             assert start_epoch > 0, '%s training to %g epochs is finished, nothing to resume.' % (weights, epochs)
+            if opt.recover_validation:  # validate the epoch the checkpoint was saved before validating, once
+                if ckpt.get('val_pending') is True:
+                    replay_epoch, pending = ckpt['epoch'], ckpt['pending_train']
+                    start_epoch = replay_epoch
+                    logger.info(f'--recover-validation: epoch {replay_epoch} was trained but its validation did not '
+                                f'finish: validating it now (no training), then continuing from epoch '
+                                f'{replay_epoch + 1}')
+                elif 'val_pending' not in ckpt:
+                    logger.info(f'--recover-validation: {weights} does not record whether its validation finished '
+                                f'(saved by an older version): resuming as usual')
         if epochs < start_epoch:
             logger.info('%s has been trained for %g epochs. Fine-tuning for %g additional epochs.' %
                         (weights, ckpt['epoch'], epochs))
@@ -505,7 +516,8 @@ def train(hyp, opt, device, tb_writer=None):
         dataloader, dataset = create_mixed_dataloader(mixed, imgsz, batch_size, gs, opt, hyp=hyp,
                                                       cache=opt.cache_images, rank=rank, world_size=opt.world_size,
                                                       workers=opt.workers, quad=opt.quad, prefix=colorstr('train: '),
-                                                      start_epoch=start_epoch, seed=data_seed or 0, epochs=epochs)
+                                                      start_epoch=start_epoch + (replay_epoch is not None),
+                                                      seed=data_seed or 0, epochs=epochs)
         data_signature = dataloader.sampler.signature()
         if rank in [-1, 0]:  # how often each source / image is seen over the whole run
             objects = measure_sources(dataset.datasets, seed=data_seed or 0)  # objects per sample, measured
@@ -661,7 +673,7 @@ def train(hyp, opt, device, tb_writer=None):
                         f'validated epochs (by mean fitness' + (', not spanning the --close-mosaic switch)'
                                                                  if opt.close_mosaic else ')'))
     recent = wdir / 'recent'  # fitness smoothing: the last k epochs' checkpoints (best.pt candidates)
-    scheduler.last_epoch = start_epoch - 1  # do not move
+    scheduler.last_epoch = start_epoch - 1 + (replay_epoch is not None)  # do not move (replay: no scheduler step)
     scaler = amp.GradScaler(enabled=cuda)
     compute_loss_ota = ComputeLossOTA(model)  # init loss class
     compute_loss = ComputeLoss(model)  # init loss class
@@ -680,7 +692,8 @@ def train(hyp, opt, device, tb_writer=None):
     epoch = start_epoch - 1  # (no epoch left: resumed from the final epoch's checkpoint saved before validating)
     if start_epoch >= epochs and rank in [-1, 0]:
         logger.warning(f'every epoch is already trained ({weights} was saved before its final validation, which did '
-                       f'not finish): nothing to train; test it with test.py --weights {last}')
+                       f'not finish): nothing to train; test it with test.py --weights {last}, or resume with '
+                       f'--recover-validation to validate the final epoch (so it can be picked for best.pt)')
     fi_start = None  # --val-start: fitness of the starting weights
     if opt.val_start and rank in [-1, 0] and not opt.resume:
         fi_start = start_evaluation(
@@ -690,6 +703,7 @@ def train(hyp, opt, device, tb_writer=None):
     for epoch in range(start_epoch, epochs):  # epoch ------------------------------------------------------------------
         t_epoch = time.time()
         model.train()
+        replaying = epoch == replay_epoch  # --recover-validation: this epoch is validated only (trained already)
 
         # Unfreeze frozen layers (optional)
         if frozen and opt.unfreeze_epoch and epoch >= opt.unfreeze_epoch:
@@ -703,10 +717,10 @@ def train(hyp, opt, device, tb_writer=None):
             logger.info(f'Closing mosaic for the last {epochs - epoch} epochs')
             dataset.close_mosaic()
             pbar = None
-            dataloader = rebuild_loader(dataloader, epoch=epoch)  # workers hold their own copy of the dataset
+            dataloader = rebuild_loader(dataloader, epoch=epoch + replaying)  # workers hold their own dataset copy
 
         # Update image weights (optional)
-        if opt.image_weights:
+        if opt.image_weights and not replaying:
             # Generate indices
             if rank in [-1, 0]:
                 cw = model.class_weights.cpu().numpy() * (1 - maps) ** 2 / nc  # class weights
@@ -726,9 +740,9 @@ def train(hyp, opt, device, tb_writer=None):
         mloss = torch.zeros(4, device=device)  # mean losses
         mkd = torch.zeros(3, device=device)  # mean distillation losses
         seen = np.zeros((len(usage_names), 2), dtype=np.int64)  # samples, objects consumed per source this epoch
-        if rank != -1:
+        if rank != -1 and not replaying:
             dataloader.sampler.set_epoch(epoch)
-        pbar = enumerate(dataloader)
+        pbar = enumerate([] if replaying else dataloader)
         logger.info(('\n' + '%10s' * 8) % ('Epoch', 'gpu_mem', 'box', 'obj', 'cls', 'total', 'labels', 'img_size'))
         if rank in [-1, 0]:
             pbar = tqdm(pbar, total=nb)  # progress bar
@@ -813,7 +827,10 @@ def train(hyp, opt, device, tb_writer=None):
             # end batch ------------------------------------------------------------------------------------------------
         # end epoch ----------------------------------------------------------------------------------------------------
 
-        if rank in [-1, 0]:  # what the data loader actually used this epoch (this process's workers in DDP)
+        if replaying:  # the training losses and learning rates as the interrupted run had them
+            s, lr = pending['s'], pending['lr']
+            mloss = torch.tensor(pending['mloss'], device=device)
+        if rank in [-1, 0] and not replaying:  # what the data loader actually used this epoch (this process's workers)
             usage_now = usage_totals(dataset)
             usage = usage_report({n: tuple(int(x) for x in seen[k]) for k, n in enumerate(usage_names)}, usage_now,
                                  usage_before)
@@ -822,7 +839,7 @@ def train(hyp, opt, device, tb_writer=None):
             with open(save_dir / 'data_usage.txt', 'a') as f:
                 f.write(f'epoch {epoch}/{epochs - 1}\n{usage}\n')
 
-        if distiller and rank in [-1, 0]:  # not part of results.txt (fixed columns), see TensorBoard train/distill_*
+        if distiller and rank in [-1, 0] and not replaying:  # not part of results.txt (fixed columns), see TensorBoard train/distill_*
             logger.info(f'distill loss (box, obj, cls): {", ".join(f"{x:.4g}" for x in mkd.tolist())} '
                         f'(x {distiller.weight} in the total loss)')
             for x, tag in zip(mkd.tolist(), ('train/distill_box', 'train/distill_obj', 'train/distill_cls')):
@@ -832,8 +849,9 @@ def train(hyp, opt, device, tb_writer=None):
                     wandb_logger.log({tag: x})
 
         # Scheduler
-        lr = [x['lr'] for x in optimizer.param_groups]  # for tensorboard
-        scheduler.step()
+        if not replaying:  # (replay: the checkpoint's optimizer already holds the next epoch's learning rates)
+            lr = [x['lr'] for x in optimizer.param_groups]  # for tensorboard
+            scheduler.step()
 
         # DDP process 0 or single-GPU
         t_val = time.time()
@@ -843,7 +861,7 @@ def train(hyp, opt, device, tb_writer=None):
             final_epoch = epoch + 1 == epochs
             save_epoch = (not opt.nosave) or (final_epoch and not opt.evolve)
 
-            def make_ckpt():
+            def make_ckpt(pending_train=None):
                 return {'epoch': epoch,
                         'best_fitness': best_fitness,
                         'training_results': results_file.read_text() if results_file.exists() else '',
@@ -853,12 +871,15 @@ def train(hyp, opt, device, tb_writer=None):
                         'optimizer': optimizer.state_dict(),
                         'data_signature': data_signature,
                         'fitness_smooth': smoother.state() if smoother is not None else None,
+                        # saved before validating: what --recover-validation needs to validate this epoch on resume
+                        'val_pending': pending_train is not None,
+                        'pending_train': pending_train,
                         'wandb_id': wandb_logger.wandb_run.id if wandb_logger.wandb else None}
 
             if save_epoch and (not opt.notest or final_epoch):
                 # the epoch's weights on disk before validating: a crash there (e.g. the OOM killer, which no
                 # exception handler sees) loses no training. Rewritten with the validation result below.
-                torch.save(make_ckpt(), last)
+                torch.save(make_ckpt({'s': s, 'mloss': mloss.tolist(), 'lr': [float(x) for x in lr]}), last)
             policy_rows = []  # val_policy: [(source, results, fitness)]
             if (not opt.notest or final_epoch) and fit_val_policy is not None:  # fitness from several val sets
                 wandb_logger.current_epoch = epoch + 1
@@ -1204,6 +1225,10 @@ if __name__ == '__main__':
                         help='fitness weight per --area-int bin (one more than cut points), default: all objects')
     parser.add_argument('--close-mosaic', type=int, default=0, help='turn off mosaic (and mixup) for the last N epochs')
     parser.add_argument('--clip-grad', type=float, default=0.0, help='clip gradient norm to this value, i.e. 10.0')
+    parser.add_argument('--recover-validation', action='store_true',
+                        help='--resume: if the run stopped while validating an epoch (its checkpoint is saved before '
+                             'validating), validate that epoch first, once, so its fitness counts for best.pt '
+                             '(default: continue with the next epoch, that validation is lost)')
     parser.add_argument('--patience-after-window', action='store_true',
                         help='with --patience and fitness smoothing: count epochs without improvement only once the '
                              'first full window exists (default: from the start, so a run can stop before any window)')
@@ -1256,10 +1281,12 @@ if __name__ == '__main__':
             sys.exit(0)  # a clean exit: a backup job queued in case of a walltime limit is not an error
         del done
         apriori = opt.global_rank, opt.local_rank
+        recover = opt.recover_validation  # given with --resume (the run's own opt.yaml may predate the option)
         with open(Path(ckpt).parent.parent / 'opt.yaml') as f:
             # replace, keeping defaults for options newer than the checkpoint's opt.yaml
             opt = argparse.Namespace(**{**vars(parser.parse_args([])), **yaml.load(f, Loader=yaml.SafeLoader)})
         opt.cfg, opt.weights, opt.resume, opt.batch_size, opt.global_rank, opt.local_rank = '', ckpt, True, opt.total_batch_size, *apriori  # reinstate
+        opt.recover_validation = recover or opt.recover_validation
         logger.info('Resuming training from %s' % ckpt)
     else:
         # opt.hyp = opt.hyp or ('hyp.finetune.yaml' if opt.weights else 'hyp.scratch.yaml')
