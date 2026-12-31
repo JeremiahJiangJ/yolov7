@@ -292,3 +292,40 @@ def test_best_curves_pooled_and_written_last(tmp_path, monkeypatch):
                for f in ('PR_curve.png', 'F1_curve.png', 'confusion_matrix.png'))
     assert (tmp_path / 'PR_curve.png').exists() and (tmp_path / 'F1_curve.png').exists()  # pooled
     assert moved[-1] == str(tmp_path / 'PR_curve.png') and not (tmp_path / '.curves_tmp').exists()
+
+
+def test_start_evaluation_reports_the_policy_fitness_and_restores_rng(tmp_path, monkeypatch):
+    """--val-start: per-source rows and the combined fitness as an epoch's validation computes them; random states
+    restored (validation drawing random numbers must not shift training's), the model itself untouched."""
+    import random
+    import types
+    import torch
+    sys.path.insert(0, str(ROOT))
+    import train as T
+    from utils.mixed_data import ValPolicy
+    scores = {'camA': (0.5, 0.4, 0.3, 0.2), 'camB': (0.9, 0.8, 0.6, 0.4)}
+
+    def fake_test(dataloader, model, **kw):
+        random.random(), np.random.rand(), torch.rand(1)  # validation may draw random numbers
+        assert model is not net  # a copy is evaluated
+        return (*scores[dataloader.name], 0, 0, 0), np.zeros(1), None, []
+    monkeypatch.setattr(T.test, 'test', fake_test)
+    net = torch.nn.Linear(1, 1)
+    random.seed(1), np.random.seed(1), torch.manual_seed(1)
+    want = (random.random(), np.random.rand(), torch.rand(1))
+    random.seed(1), np.random.seed(1), torch.manual_seed(1)
+    opt = types.SimpleNamespace(fitness_metric_weights=[0, 0, 0.9, 0.1], fitness_area_weights=None)
+    policy = ValPolicy(['camA', 'camB'], 'geomean', {'camA': 2, 'camB': 1})
+    class Loader(list):  # len(): batches; .dataset: images; .name: which scores
+        def __init__(self, name):
+            super().__init__([0])
+            self.name, self.dataset = name, [0] * 5
+    loaders = [(n, Loader(n)) for n in ('camA', 'camB')]
+    fi = T.start_evaluation(net, policy, [(n, L) for n, L in loaders], None, 1, opt, {}, tmp_path, 'w.pt')
+    assert (random.random(), np.random.rand(), torch.rand(1)) == want
+    fa, fb = 0.9 * 0.3 + 0.1 * 0.2, 0.9 * 0.6 + 0.1 * 0.4
+    assert fi == pytest.approx(fa ** (2 / 3) * fb ** (1 / 3))
+    rows = {ln.split()[0]: [float(x) for x in ln.split()[1:]] for ln in (tmp_path / 'val_start.txt').read_text()
+            .splitlines()[2:] if ln.strip()}
+    assert rows['camA'] == pytest.approx([*scores['camA'], fa], abs=1e-4)
+    assert rows['[geomean]'][-1] == pytest.approx(fi, abs=1e-4)

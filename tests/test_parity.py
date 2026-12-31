@@ -190,3 +190,21 @@ def test_resume_is_unchanged(base_root, fx, generalist):
         (d / 'opt.yaml').write_text(yaml.safe_dump(opt))
         dirs[k] = resume(code, d)
     assert_same_run(dirs['base'], dirs['new'])
+
+
+def test_val_start_reports_and_changes_nothing(base_root, fx, generalist):
+    """--val-start (H7): the run is identical to the baseline's without it; val_start.txt holds the starting weights'
+    metrics (as test.py measures them) and, at the end, the selected best.pt against them."""
+    root, p = fx
+    gen = run(ROOT, root, 'gen_valstart', *GENERALIST, '--data', str(p['mixed']), '--hyp', str(p['hyp']),
+              '--val-start')
+    assert_same_run(generalist['base'], gen)
+    txt = (gen / 'val_start.txt').read_text()
+    assert '(none: random init)' in txt and '[geomean]' in txt and 'camA' in txt and 'end of run: ' in txt
+    start = root / 'gen_best.pt'
+    shutil.copy2(generalist['base'] / 'weights' / 'best.pt', start)
+    args = ['--weights', str(start), '--adam', '--epochs', '2', '--save-period', '1', '--data', str(p['target']),
+            '--hyp', str(p['hyp_ft'])]
+    ft = run(ROOT, root, 'ft_valstart', *args, '--val-start')
+    assert_same_run(run(base_root, root, 'ft_base2', *args), ft)
+    assert 'end of run: best.pt = epoch' in (ft / 'val_start.txt').read_text()

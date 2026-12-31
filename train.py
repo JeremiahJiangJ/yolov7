@@ -81,6 +81,38 @@ def policy_validation(policy, fit_val, nc, opt, test_kwargs):
     return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
 
 
+def start_evaluation(model, fit_val_policy, fit_val, testloader, nc, opt, test_kwargs, save_dir, weights):
+    """--val-start: the starting weights (before any training) on the same val sets and fitness as every epoch, written
+    to val_start.txt. Reporting only: not part of results.txt, smoothing, patience or best.pt. A copy of the model is
+    evaluated and every random state is restored afterwards, so training is exactly as without it."""
+    rng = (random.getstate(), np.random.get_state(), torch.get_rng_state(),
+           torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+    try:
+        m = deepcopy(model)
+        kw = {**test_kwargs, 'model': m, 'verbose': False, 'plots': False, 'compute_loss': None}
+        if fit_val_policy is not None:
+            results, _, _, fi, rows, _ = policy_validation(fit_val_policy, fit_val, nc, opt, kw)
+            rows = [(n, r[:4], f) for n, r, f in rows] + [(f'[{fit_val_policy.combine}]', results[:4], fi)]
+        else:
+            results, _, _, area = test.test(dataloader=testloader, **kw)
+            fi = float(np.ravel(area_fitness(results, area, opt.fitness_metric_weights, opt.fitness_area_weights))[0])
+            rows = [('val', results[:4], fi)]
+        del m
+    finally:
+        random.setstate(rng[0])
+        np.random.set_state(rng[1])
+        torch.set_rng_state(rng[2])
+        if rng[3] is not None:
+            torch.cuda.set_rng_state_all(rng[3])
+    lines = [f'starting weights: {weights or "(none: random init)"}, before training (reporting only: not part of '
+             f'results.txt, smoothing, patience or best.pt)',
+             ('%14s' + '%12s' * 5) % ('source', 'P', 'R', 'mAP@.5', 'mAP@.5:.95', 'fitness')]
+    lines += [('%14s' + '%12.4g' * 5) % (n, *r4, f) for n, r4, f in rows]
+    (save_dir / 'val_start.txt').write_text('\n'.join(lines) + '\n')
+    logger.info(colorstr('val start: ') + f'starting weights fitness {fi:.4g} (written to {save_dir / "val_start.txt"})')
+    return float(fi)
+
+
 def best_curves(fit_val, testloader, data_dict, weights, save_dir, imgsz, batch_size, opt, device, wandb_logger=None):
     """The last thing a run writes: PR / F1 / P / R curves, confusion matrix and val batch images of the final model
     (best.pt, else last.pt), after it is stripped and the final test is done, so their presence means the run's
@@ -590,6 +622,12 @@ def train(hyp, opt, device, tb_writer=None):
     if start_epoch >= epochs and rank in [-1, 0]:
         logger.warning(f'every epoch is already trained ({weights} was saved before its final validation, which did '
                        f'not finish): nothing to train; test it with test.py --weights {last}')
+    fi_start = None  # --val-start: fitness of the starting weights
+    if opt.val_start and rank in [-1, 0] and not opt.resume:
+        fi_start = start_evaluation(
+            ema.ema, fit_val_policy, fit_val, testloader, nc, opt,
+            dict(data=data_dict, batch_size=val_bs, imgsz=imgsz_test, single_cls=opt.single_cls, save_dir=save_dir,
+                 v5_metric=opt.v5_metric, area_int=opt.area_int, class_frames=train_class_frames), save_dir, weights)
     for epoch in range(start_epoch, epochs):  # epoch ------------------------------------------------------------------
         t_epoch = time.time()
         model.train()
@@ -978,6 +1016,20 @@ def train(hyp, opt, device, tb_writer=None):
                 logger.info(colorstr('fitness smoothing: ') + f'best.pt = epoch {b["pick"]} (fitness '
                             f'{b["pick_fitness"]:.4g}), from epochs {b["window"][0]}-{b["window"][1]} (mean '
                             f'{b["mean"]:.4g}: the less optimistic estimate)')
+        if fi_start is not None:  # --val-start: the starting weights against the selected best.pt, same metric
+            if smoother is not None and smoother.best is not None:
+                sel_epoch, sel_fi = smoother.best['pick'], smoother.best['pick_fitness']
+            elif smoother is None and best.exists():  # (saved on a new best and on ties with it)
+                sel_epoch, sel_fi = torch_load(best, map_location='cpu')['epoch'], float(np.ravel(best_fitness)[0])
+            else:
+                sel_epoch = sel_fi = None
+            msg = ('no best.pt was selected in this run' if sel_fi is None else
+                   f'best.pt = epoch {sel_epoch}, fitness {sel_fi:.4g}; starting weights {fi_start:.4g}; difference '
+                   f'{sel_fi - fi_start:+.4g}' + ('' if sel_fi > fi_start else
+                                                  ' (no improvement over the starting weights)'))
+            logger.info(colorstr('val start: ') + msg)
+            with open(save_dir / 'val_start.txt', 'a') as f:
+                f.write(f'\nend of run: {msg}\n')
         # Strip optimizers
         final = best if best.exists() else last  # final model
         for f in last, best:
@@ -1092,6 +1144,9 @@ if __name__ == '__main__':
                         help='fitness weight per --area-int bin (one more than cut points), default: all objects')
     parser.add_argument('--close-mosaic', type=int, default=0, help='turn off mosaic (and mixup) for the last N epochs')
     parser.add_argument('--clip-grad', type=float, default=0.0, help='clip gradient norm to this value, i.e. 10.0')
+    parser.add_argument('--val-start', action='store_true',
+                        help='before training, validate the starting weights on the same val sets and fitness as '
+                             'every epoch (val_start.txt); reporting only, training is unchanged')
     parser.add_argument('--patience', type=int, default=0, help='stop after N epochs without fitness improvement')
     parser.add_argument('--unfreeze-epoch', type=int, default=0, help='unfreeze --freeze layers from this epoch')
     parser.add_argument('--label-folder-name', type=str, default=DEFAULT_LABEL_FOLDER,
