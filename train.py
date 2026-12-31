@@ -303,7 +303,9 @@ def train(hyp, opt, device, tb_writer=None):
         transfer = opt.transfer_head and not opt.resume
         if transfer:  # the detection layer is copied below, class by class
             exclude.append(head_prefix(model))
-        state_dict = ckpt['model'].float().state_dict()  # to FP32
+        # --fresh-start: a mid-run checkpoint's EMA (the validated weights, what best.pt holds), not its raw model
+        src = ckpt['ema'] if opt.fresh_start and not opt.resume and ckpt.get('ema') is not None else ckpt['model']
+        state_dict = src.float().state_dict()  # to FP32
         state_dict = intersect_dicts(state_dict, model.state_dict(), exclude=exclude)  # intersect
         model.load_state_dict(state_dict, strict=False)  # load
         logger.info('Transferred %g/%g items from %s' % (len(state_dict), len(model.state_dict()), weights))  # report
@@ -435,7 +437,16 @@ def train(hyp, opt, device, tb_writer=None):
     start_epoch, best_fitness = 0, 0.0
     ckpt_data_signature = None
     smooth_state = None  # FitnessSmoother state of a resumed run
-    if pretrained:
+    if pretrained and not opt.resume and ckpt.get('optimizer') is not None:  # a mid-run checkpoint as --weights
+        if opt.fresh_start:
+            logger.info(f'--fresh-start: {weights} is a mid-run checkpoint (epoch {ckpt["epoch"]}): loaded its EMA '
+                        f'weights only; optimizer, EMA, epoch and best fitness start fresh')
+        else:
+            logger.warning(f'WARNING: {weights} is a mid-run checkpoint (epoch {ckpt["epoch"]}, not stripped): its '
+                           f'optimizer state, best fitness ({float(np.ravel(ckpt["best_fitness"])[0]):.4g}), EMA '
+                           f'({ckpt.get("updates")} updates) and epoch count are restored, so training continues from '
+                           f'epoch {ckpt["epoch"] + 1}. To start fresh from its weights: --fresh-start')
+    if pretrained and (opt.resume or not opt.fresh_start):
         # Optimizer
         if ckpt['optimizer'] is not None:
             optimizer.load_state_dict(ckpt['optimizer'])
@@ -1182,6 +1193,9 @@ if __name__ == '__main__':
                         help='fitness weight per --area-int bin (one more than cut points), default: all objects')
     parser.add_argument('--close-mosaic', type=int, default=0, help='turn off mosaic (and mixup) for the last N epochs')
     parser.add_argument('--clip-grad', type=float, default=0.0, help='clip gradient norm to this value, i.e. 10.0')
+    parser.add_argument('--fresh-start', action='store_true',
+                        help='--weights from a mid-run (unstripped) checkpoint: load its EMA weights only, with a fresh '
+                             'optimizer, EMA, epoch count and best fitness (default: those are restored, as upstream)')
     parser.add_argument('--val-start', action='store_true',
                         help='before training, validate the starting weights on the same val sets and fitness as '
                              'every epoch (val_start.txt); reporting only, training is unchanged')
@@ -1218,6 +1232,7 @@ if __name__ == '__main__':
 
     # Resume
     wandb_run = check_wandb_resume(opt)
+    assert not (opt.resume and opt.fresh_start), '--fresh-start goes with --weights; --resume continues a run as it was'
     if opt.resume and not wandb_run:  # resume an interrupted run
         ckpt = opt.resume if isinstance(opt.resume, str) else get_latest_run()  # specified or most recent path
         assert os.path.isfile(ckpt), 'ERROR: --resume checkpoint does not exist'

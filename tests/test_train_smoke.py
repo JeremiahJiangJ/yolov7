@@ -415,3 +415,38 @@ def test_weight_decay_scaling_in_the_optimizer(data, tmp_path):
         run, _ = train(root, paths['plain'], name, '--adam', '--save-period', '1', epochs=1, hyp=hp)
         g = torch.load(run / 'weights' / 'epoch_000.pt', map_location='cpu', weights_only=False)['optimizer']
         assert [x['weight_decay'] for x in g['param_groups']] == [0.0, pytest.approx(want), 0.0], name
+
+
+def test_fresh_start_from_a_mid_run_checkpoint(data, tmp_path):
+    """H3: --weights with an unstripped checkpoint restores its training state, with a warning (as upstream);
+    --fresh-start trains exactly as from the same checkpoint stripped (its EMA weights, fresh optimizer, EMA, epoch 0).
+    --resume with --fresh-start is refused."""
+    import shutil
+    import torch
+    sys.path.insert(0, str(ROOT))
+    from utils.general import strip_optimizer
+    root, paths = data
+    src, _ = train(root, paths['plain'], 'fs_src', '--save-period', '1', epochs=2)
+    mid = tmp_path / 'mid.pt'
+    shutil.copy2(src / 'weights' / 'epoch_000.pt', mid)
+    stripped = tmp_path / 'stripped.pt'
+    strip_optimizer(str(mid), str(stripped))
+    w = ['--weights', str(mid), '--cfg', '']
+    _, log = train(root, paths['plain'], 'fs_restore', *w, '--save-period', '1', epochs=2)
+    assert 'is a mid-run checkpoint (epoch 0, not stripped)' in log and '--fresh-start' in log
+    fresh, log = train(root, paths['plain'], 'fs_fresh', *w, '--fresh-start', '--save-period', '1', epochs=2)
+    assert 'loaded its EMA weights only' in log
+    ref, _ = train(root, paths['plain'], 'fs_ref', '--weights', str(stripped), '--cfg', '', '--save-period', '1',
+                   epochs=2)
+    assert (fresh / 'results.txt').read_text() == (ref / 'results.txt').read_text()
+    assert len((fresh / 'results.txt').read_text().splitlines()) == 2  # epochs 0 and 1 trained, not 1 only
+    for f in ('epoch_000.pt', 'epoch_001.pt', 'last.pt'):
+        a = torch.load(fresh / 'weights' / f, map_location='cpu', weights_only=False)
+        b = torch.load(ref / 'weights' / f, map_location='cpu', weights_only=False)
+        for k in ('model', 'ema'):
+            if a.get(k) is not None:
+                sa, sb = a[k].state_dict(), b[k].state_dict()
+                assert all(torch.equal(sa[n], sb[n]) for n in sa), (f, k)
+    r = subprocess.run([sys.executable, 'train.py', '--resume', str(src / 'weights' / 'last.pt'), '--fresh-start'],
+                       capture_output=True, text=True, cwd=ROOT, timeout=300)
+    assert r.returncode != 0 and '--fresh-start goes with --weights' in r.stderr
