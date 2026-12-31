@@ -148,6 +148,10 @@ def main():
     parser.add_argument('--train-cache-path', default=None,
                         help='when measuring: label caches where train.py --train-cache-path puts them '
                              '(default: next to the labels), so a kept cache is the one training reads')
+    parser.add_argument('--object-compensation-power', type=float, default=None, metavar='BETA',
+                        help='--balance-by objects: divide by objects per sample to the power BETA in [0, 1] (default '
+                             '1: full compensation, sources with few objects per sample get as many objects as the '
+                             'others; 0: as --balance-by samples; 0.5: half way, in log terms)')
     parser.add_argument('--keep-cache', action='store_true',
                         help='when measuring (--balance-by objects or --measure): keep the label caches it '
                              'builds (default: delete them on exit, as train.py does), e.g. for train.py '
@@ -169,6 +173,12 @@ def main():
     opt = parser.parse_args()
     if opt.purpose in ('finetune', 'specialist') and not opt.target:
         parser.error(f'--purpose {opt.purpose} needs --target <source name>')
+    if opt.object_compensation_power is not None:
+        b = opt.object_compensation_power
+        if opt.balance_by != 'objects':
+            parser.error('--object-compensation-power goes with --balance-by objects')
+        if not (np.isfinite(b) and 0 <= b <= 1):
+            parser.error(f'--object-compensation-power must be in [0, 1], got {b}')
     if opt.frames and opt.balance_by != 'samples':
         parser.error(f'--frames skips reading the sources, but --balance-by {opt.balance_by} needs them (frames is '
                      f'the default): add --balance-by samples, or drop --frames')
@@ -305,11 +315,15 @@ def main():
                                         train_cache_path=opt.train_cache_path)
             ops = np.asarray([m[0] for m in measure_sources(datasets, measure)])
             empty = [nm for nm, x in zip(names, ops) if x <= 0]
-            if opt.balance_by == 'objects' and empty:
+            if opt.balance_by == 'objects' and empty and opt.object_compensation_power != 0:
                 sys.exit(f'error: --balance-by objects: no objects in the measured samples of {empty} (e.g. background '
                          f'only): use --balance-by samples or frames')
     per_sample = {'samples': np.ones(len(n)), 'frames': fps, 'objects': ops}[opt.balance_by]
     what = {'samples': 'training samples', 'frames': 'frames loaded', 'objects': 'objects'}[opt.balance_by]
+    beta = opt.object_compensation_power
+    if opt.balance_by == 'objects' and beta is not None and beta != 1:  # (omitted or 1: the division above, as is)
+        per_sample = ops ** beta
+        what = f'objects, compensated to the power {beta:g}'
 
     notes, schedule, hit, ceiling = [], None, np.zeros(len(n), dtype=bool), None
     if opt.purpose in ('generalist', 'balanced'):

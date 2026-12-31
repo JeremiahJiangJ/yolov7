@@ -151,6 +151,38 @@ def test_measuring_keeps_label_caches_only_with_keep_cache(tmp_path):
     assert all(x.parent == tmp_path / 'cc' for x in caches())
 
 
+def test_object_compensation_power(tmp_path):
+    """H11: omitted and 1 give the existing weights exactly; 0 the --balance-by samples weights; in between the
+    dense : sparse weight ratio is (objects per sample ratio) ^ beta, so beta 0.5 is the geometric middle."""
+    from conftest import make_source
+    data = {'nc': 1, 'names': ['o'], 'resize': 'native', 'train_sources': [
+        {'name': 'dense', 'path': make_source(tmp_path, 'dense', (320, 320), (60, 60, 60), 6, objects=8, seed=0,
+                                              obj_px=(8, 16)), 'val': '/x'},
+        {'name': 'sparse', 'path': make_source(tmp_path, 'sparse', (320, 320), (60, 60, 60), 6, objects=1, seed=1)}]}
+    p = tmp_path / 'd.yaml'
+    p.write_text(yaml.safe_dump(data))
+    base = ['--purpose', 'generalist', '--epochs', '10', '--measure', '8']
+
+    def weights(*args):
+        out = tmp_path / 'out.yaml'
+        r = propose(p, *base, *args, '--out', str(out))
+        return {s['name']: s['weight'] for s in yaml.safe_load(out.read_text())['train_sources']}, r.stdout
+    w_obj, out_obj = weights('--balance-by', 'objects')
+    w1, out1 = weights('--balance-by', 'objects', '--object-compensation-power', '1')
+    assert w1 == w_obj and out1 == out_obj  # explicit legacy value: identical weights and plan
+    w0, _ = weights('--balance-by', 'objects', '--object-compensation-power', '0')
+    assert w0 == weights('--balance-by', 'samples')[0]
+    wh, out_h = weights('--balance-by', 'objects', '--object-compensation-power', '0.5')
+    ratio = {k: w['dense'] / w['sparse'] for k, w in (('0', w0), ('0.5', wh), ('1', w1))}
+    assert ratio['1'] < ratio['0.5'] < ratio['0'] and ratio['1'] < 0.5  # the sparse source gets more samples
+    assert ratio['0.5'] / ratio['0'] == pytest.approx((ratio['1'] / ratio['0']) ** 0.5, rel=0.03)
+    assert 'compensated to the power 0.5' in out_h
+    for bad, msg in ((['--balance-by', 'objects', '--object-compensation-power', '1.5'], 'must be in [0, 1]'),
+                     (['--balance-by', 'frames', '--object-compensation-power', '0.5'], 'goes with --balance-by')):
+        r = propose(p, *base, *bad, check=False)
+        assert r.returncode != 0 and msg in r.stderr
+
+
 @pytest.fixture
 def share_yaml(tmp_path):
     def make(**shares):
