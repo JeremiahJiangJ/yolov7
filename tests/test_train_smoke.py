@@ -450,3 +450,45 @@ def test_fresh_start_from_a_mid_run_checkpoint(data, tmp_path):
     r = subprocess.run([sys.executable, 'train.py', '--resume', str(src / 'weights' / 'last.pt'), '--fresh-start'],
                        capture_output=True, text=True, cwd=ROOT, timeout=300)
     assert r.returncode != 0 and '--fresh-start goes with --weights' in r.stderr
+
+
+def simulate_patience(scores, k, patience, after_window):
+    """The training loop's smoothing and --patience bookkeeping on a sequence of epoch fitness values: the epoch
+    it stops at (None: ran to the end) and the best.pt epoch at that point."""
+    sys.path.insert(0, str(ROOT))
+    from train import patience_stop
+    from utils.metrics import FitnessSmoother
+    sm, best_epoch = FitnessSmoother(k), -1
+    for epoch, fi in enumerate(scores):
+        w = sm.update(epoch, fi)
+        if w and w['improved']:
+            best_epoch = epoch
+        if patience_stop(epoch, best_epoch, patience, sm, after_window):
+            return epoch, (sm.best or {}).get('pick')
+    return None, (sm.best or {}).get('pick')
+
+
+def test_patience_after_the_first_smoothing_window():
+    """smooth 5, patience 3: upstream's rule stops a steadily improving run at epoch 2, before any window (no best.pt);
+    with --patience-after-window the first window (epochs 0-4) sets the baseline and three non-improving windows stop
+    it at epoch 7, with best.pt = epoch 4."""
+    up = [0.1, 0.2, 0.3, 0.4, 0.5]
+    assert simulate_patience(up + [0.0] * 5, 5, 3, False) == (2, None)
+    assert simulate_patience(up + [0.0] * 5, 5, 3, True) == (7, 4)
+    assert simulate_patience(up + [0.6, 0.7, 0.8, 0.9], 5, 3, True) == (None, 8)  # still improving: no stop
+    # without smoothing both rules are the same
+    sys.path.insert(0, str(ROOT))
+    from train import patience_stop
+    assert all(patience_stop(e, b, 3, None, True) == patience_stop(e, b, 3, None, False)
+               for e in range(10) for b in range(-1, e + 1))
+
+
+def test_patience_after_window_in_training(data):
+    """In train.py: smoothing 3, patience 2 on a run whose fitness never improves after the first window: upstream's
+    rule stops at epoch 1 (no window yet), --patience-after-window at epoch 4 (window 0-2, then 2 epochs)."""
+    root, paths = data
+    _, log = train(root, paths['plain'], 'pat_up', '--fitness-smooth', '3', '--patience', '2', epochs=8)
+    assert 'Early stopping at epoch 1' in log
+    _, log = train(root, paths['plain'], 'pat_win', '--fitness-smooth', '3', '--patience', '2',
+                   '--patience-after-window', epochs=8)
+    assert 'Early stopping at epoch 4' in log

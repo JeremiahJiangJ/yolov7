@@ -81,6 +81,16 @@ def policy_validation(policy, fit_val, nc, opt, test_kwargs):
     return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
 
 
+def patience_stop(epoch, best_epoch, patience, smoother=None, after_window=False):
+    """--patience: stop after `patience` epochs since fitness last improved (best_epoch: -1 before any improvement).
+    With smoothing, improving means a better window, and before the first full window best_epoch is still -1, so
+    upstream's rule can stop a steadily improving run before any window exists (and before any best.pt).
+    after_window (--patience-after-window): with smoothing, count only once a window has set a baseline."""
+    if after_window and smoother is not None and smoother.best is None:
+        return False
+    return epoch - best_epoch >= patience
+
+
 def effective_weight_decay(hyp, total_batch_size, accumulate):
     """(weight decay of the decayed group, log line). hyp weight_decay_scaling: effective_batch (default, upstream):
     weight_decay x global batch x accumulation / weight_decay_reference_batch (default 64, upstream's nominal batch);
@@ -1018,7 +1028,8 @@ def train(hyp, opt, device, tb_writer=None):
 
         # Early stopping (optional), only rank 0 knows the fitness
         if opt.patience and not opt.notest:
-            stop = int(rank in [-1, 0] and epoch - best_epoch >= opt.patience)
+            stop = int(rank in [-1, 0] and patience_stop(epoch, best_epoch, opt.patience, smoother,
+                                                         opt.patience_after_window))
             if rank != -1:  # every DDP rank must leave the loop together
                 stop_t = torch.tensor([stop], device=device)
                 dist.broadcast(stop_t, 0)
@@ -1193,6 +1204,9 @@ if __name__ == '__main__':
                         help='fitness weight per --area-int bin (one more than cut points), default: all objects')
     parser.add_argument('--close-mosaic', type=int, default=0, help='turn off mosaic (and mixup) for the last N epochs')
     parser.add_argument('--clip-grad', type=float, default=0.0, help='clip gradient norm to this value, i.e. 10.0')
+    parser.add_argument('--patience-after-window', action='store_true',
+                        help='with --patience and fitness smoothing: count epochs without improvement only once the '
+                             'first full window exists (default: from the start, so a run can stop before any window)')
     parser.add_argument('--fresh-start', action='store_true',
                         help='--weights from a mid-run (unstripped) checkpoint: load its EMA weights only, with a fresh '
                              'optimizer, EMA, epoch count and best fitness (default: those are restored, as upstream)')
