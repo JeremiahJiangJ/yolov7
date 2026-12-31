@@ -242,6 +242,23 @@ augmentation and loss gains):
 commented-out `scale_min` / `scale_max` ([section 9](#scale-augmentation-scale_min--scale_max)) and the optional
 losses (`nwd`, `iou_loss`, `slide`; [section 7](#7-training-recipe-options)).
 
+### Warmup and weight-decay scaling (optional hyp keys)
+
+Without these keys training is exactly as before (the shipped hyp files do not set them). Given at the values in the
+"default" column they also change nothing.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `warmup_min_iters` | 1000 | floor on the warmup length in loader iterations (batches). Upstream's fixed floor: warmup is `max(round(warmup_epochs x batches per epoch), 1000)`, so on small epochs it spans many more than `warmup_epochs` (40 batches an epoch: 25 epochs instead of 3). 0: exactly `warmup_epochs`. `warmup_epochs: 0` with `warmup_min_iters: 0`: no warmup |
+| `warmup_max_fraction` | none | cap on the warmup length as a fraction of the run's iterations (epochs x batches per epoch), e.g. 0.1 |
+
+The log shows the warmup used, in iterations and epochs, and what changed it (`warmup: 1000 iterations = 25.00 epochs
+of 40 batches (requested 3 epochs = 120; raised to the warmup_min_iters floor)`). With gradient accumulation, optimizer
+updates are fewer than iterations. During warmup the learning rate rises linearly from 0 (biases: from
+`warmup_bias_lr`) to the scheduled value; after it, the cosine (or `--linear-lr`) schedule, stepped once per epoch.
+Check whether the floor binds before changing it: it does when an epoch has fewer than `1000 / warmup_epochs` batches
+(`data_plan.txt` and the log give the epoch size). Change one of warmup, weight decay and learning rate at a time.
+
 ---
 
 ## 6. Evaluation and fitness
@@ -1166,7 +1183,7 @@ python -m pytest tests -m "not slow"   # without the end-to-end train.py / test.
 | `tests/test_ota.py` | OTA assignment: identical to upstream on dense scenes with duplicate candidates; saturated (fp16 / fp32 sigmoid of 1) confident detections matched as unsaturated ones; no targets on CPU; non-square images; no autograd graph |
 | `tests/test_models.py` | yolov7-tiny and the P2 config: strides, loss weights, both losses, output shapes, pretrained weight transfer; NWD values and the box-loss blend; NWD assignment (stock unchanged, more positives for small objects); Wise-IoU v3 (value, running mean in training only); slide loss weights; new losses off by default; training steps with all of them (incl. `nwd_assign`) |
 | `tests/test_parity.py` (`slow`) | parity with a baseline revision (`PARITY_BASE`, default `3ef5d82`, as a git worktree): generalist (AdamW, `val_policy` geomean with weights, smoothing), fine-tune from its `best.pt`, `--weights` with an unstripped checkpoint, `--resume` from a mid-run checkpoint; each compared exactly (model, EMA and optimizer state of every checkpoint, `results.txt`, `source_results.txt`, `fitness_smooth.txt`, `data_usage.txt`), also with every new setting given at its legacy value; `--val-start` leaves the run identical |
-| `tests/test_train_smoke.py` (`slow`) | `start_evaluation` rows and combined fitness, random states restored; `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map`; a run killed during its final validation keeps the final epoch's weights and `--resume` finishes it; `val_policy:` (`geomean` with weights, `pooled`) with a target without a val: per-source and combined fitness in `source_results.txt`, the geomean row recomputed from the per-source rows, `best.pt` the very weights of the best epoch; final-model plots in the run folder, per `val_policy` source, and after a `--patience` stop; `best_curves` pools the sources' curves and moves `PR_curve.png` last; `smooth: 2` with `--close-mosaic 1` (`fitness_smooth.txt` windows, `best.pt` the very weights of the best window's best epoch, `recent/` removed); a val set with more classes than the model stops before training, `--single-cls` trains; `data.yaml`, `epoch_times.txt` and `run_info.yaml` written; `--patience` early stop ends the run normally |
+| `tests/test_train_smoke.py` (`slow`) | warmup length (legacy floor, explicit floor and cap, none); per-group learning rates (biases included) during warmup, at its end and after, and the legacy floor still holding; `start_evaluation` rows and combined fitness, random states restored; `train.py` with a multi-source yaml (schedule, `simulated`, `--close-mosaic`, `--save-period`, `nwd`, `nwd_assign`) and `test.py` on it; the P2 model on a plain yaml with `iou_loss: wiou` and `slide: 1`, two seeded runs identical; pretraining on a curated source (nc 6) with a weight-0 camera source validated, the final test (curated and folder `test:` sets, a broken one reported as FAILED without failing the run), `test.py --source` on the curated val and `--task test` on its test split, then a fine-tune with `--transfer-head --class-map`; a run killed during its final validation keeps the final epoch's weights and `--resume` finishes it; `val_policy:` (`geomean` with weights, `pooled`) with a target without a val: per-source and combined fitness in `source_results.txt`, the geomean row recomputed from the per-source rows, `best.pt` the very weights of the best epoch; final-model plots in the run folder, per `val_policy` source, and after a `--patience` stop; `best_curves` pools the sources' curves and moves `PR_curve.png` last; `smooth: 2` with `--close-mosaic 1` (`fitness_smooth.txt` windows, `best.pt` the very weights of the best window's best epoch, `recent/` removed); a val set with more classes than the model stops before training, `--single-cls` trains; `data.yaml`, `epoch_times.txt` and `run_info.yaml` written; `--patience` early stop ends the run normally |
 
 **Earlier manual checks**, all on CPU with synthetic data (generated frames with known objects; real camera data and
 GPUs were not available):

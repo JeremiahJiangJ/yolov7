@@ -81,6 +81,28 @@ def policy_validation(policy, fit_val, nc, opt, test_kwargs):
     return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
 
 
+def warmup_iterations(hyp, nb, epochs):
+    """Warmup length in loader iterations (batches; with accumulation, optimizer updates are fewer). Upstream:
+    max(round(warmup_epochs x batches per epoch), 1000). hyp keys, both optional: warmup_min_iters (default 1000,
+    the upstream floor) and warmup_max_fraction (default none: no cap), a cap as a fraction of the run's iterations
+    (epochs x batches per epoch). warmup_epochs 0 with warmup_min_iters 0: no warmup."""
+    req = round(hyp['warmup_epochs'] * nb)
+    floor = int(hyp.get('warmup_min_iters', 1000))
+    assert floor >= 0, f'warmup_min_iters must be >= 0, got {floor}'
+    assert hyp.get('warmup_max_fraction') is None or 0 <= float(hyp['warmup_max_fraction']) <= 1, \
+        f'warmup_max_fraction must be in [0, 1], got {hyp["warmup_max_fraction"]}'
+    nw = max(req, floor)
+    frac = hyp.get('warmup_max_fraction')
+    cap = None if frac is None else math.floor(float(frac) * epochs * nb)
+    if cap is not None:
+        nw = min(nw, cap)
+    why = ('' if nw == req else f' (requested {hyp["warmup_epochs"]:g} epochs = {req}; ' +
+           ('raised to the warmup_min_iters floor' if nw == floor and floor > req else
+            'cut to warmup_max_fraction of the run') + ')')
+    logger.info(colorstr('warmup: ') + f'{nw} iterations = {nw / max(nb, 1):.2f} epochs of {nb} batches' + why)
+    return nw
+
+
 def start_evaluation(model, fit_val_policy, fit_val, testloader, nc, opt, test_kwargs, save_dir, weights):
     """--val-start: the starting weights (before any training) on the same val sets and fitness as every epoch, written
     to val_start.txt. Reporting only: not part of results.txt, smoothing, patience or best.pt. A copy of the model is
@@ -575,7 +597,7 @@ def train(hyp, opt, device, tb_writer=None):
     stopped_early = False
     run_timer = RunTimer(save_dir, opt, torch.cuda.get_device_name(device) if device.type == 'cuda' else device.type,
                          start_epoch, epochs) if rank in [-1, 0] else None
-    nw = max(round(hyp['warmup_epochs'] * nb), 1000)  # number of warmup iterations, max(3 epochs, 1k iterations)
+    nw = warmup_iterations(hyp, nb, epochs)  # max(warmup_epochs, 1k iterations), see warmup_iterations()
     # nw = min(nw, (epochs - start_epoch) / 2 * nb)  # limit warmup to < 1/2 of training
     maps = np.zeros(nc)  # mAP per class
     results = (0, 0, 0, 0, 0, 0, 0)  # P, R, mAP@.5, mAP@.5-.95, val_loss(box, obj, cls)
@@ -683,7 +705,7 @@ def train(hyp, opt, device, tb_writer=None):
             imgs = imgs.to(device, non_blocking=True).float() / 255.0  # uint8 to float32, 0-255 to 0.0-1.0
 
             # Warmup
-            if ni <= nw:
+            if nw and ni <= nw:  # (nw 0: no warmup, only with warmup_epochs 0 and warmup_min_iters 0)
                 xi = [0, nw]  # x interp
                 # model.gr = np.interp(ni, xi, [0.0, 1.0])  # iou loss ratio (obj_loss = 1.0 or iou)
                 accumulate = max(1, np.interp(ni, xi, [1, nbs / total_batch_size]).round())

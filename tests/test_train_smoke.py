@@ -329,3 +329,56 @@ def test_start_evaluation_reports_the_policy_fitness_and_restores_rng(tmp_path, 
             .splitlines()[2:] if ln.strip()}
     assert rows['camA'] == pytest.approx([*scores['camA'], fa], abs=1e-4)
     assert rows['[geomean]'][-1] == pytest.approx(fi, abs=1e-4)
+
+
+def test_warmup_iterations():
+    """H1: upstream's max(round(warmup_epochs x batches), 1000) without the new keys; the floor and the cap when
+    given; no warmup with warmup_epochs 0 and warmup_min_iters 0."""
+    sys.path.insert(0, str(ROOT))
+    from train import warmup_iterations as w
+    assert w({'warmup_epochs': 3}, 40, 100) == 1000 and w({'warmup_epochs': 3}, 391, 100) == 1173
+    assert w({'warmup_epochs': 0}, 40, 100) == 1000  # upstream: the floor even with warmup_epochs 0
+    assert w({'warmup_epochs': 3, 'warmup_min_iters': 1000}, 40, 100) == 1000  # explicit legacy value
+    assert w({'warmup_epochs': 3, 'warmup_min_iters': 0}, 40, 100) == 120
+    assert w({'warmup_epochs': 0, 'warmup_min_iters': 0}, 40, 100) == 0
+    assert w({'warmup_epochs': 3, 'warmup_max_fraction': 0.1}, 40, 100) == 400  # floor 1000 cut to 10% of 4000
+    assert w({'warmup_epochs': 3, 'warmup_min_iters': 0, 'warmup_max_fraction': 0.1}, 391, 100) == 1173
+    assert w({'warmup_epochs': 3, 'warmup_max_fraction': 0}, 1, 1) == 0  # one-step run: no division by zero
+    with pytest.raises(AssertionError, match='warmup_max_fraction'):
+        w({'warmup_epochs': 3, 'warmup_max_fraction': 1.5}, 40, 100)
+
+
+def logged_lrs(run):
+    """{group: [lr of each epoch's last batch]} from TensorBoard (x/lr0: no-decay weights, lr1: decayed, lr2: biases)."""
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    ea = EventAccumulator(str(run))
+    ea.Reload()
+    return {g: [e.value for e in ea.Scalars(f'x/lr{g}')] for g in range(3)}
+
+
+def test_warmup_lr_first_transition_last(data, tmp_path):
+    """The learning rate each group gets with warmup_min_iters 0 and 1 warmup epoch: rising during warmup (biases
+    from warmup_bias_lr), then the cosine schedule, for every group; and the legacy floor still holding a 3-epoch run
+    in warmup."""
+    import math
+    root, paths = data
+    hyp = yaml.safe_load((ROOT / 'data' / 'hyp.scratch.tiny.yaml').read_text())
+    hyp.update(warmup_epochs=1, warmup_min_iters=0, warmup_bias_lr=0.1)
+    hp = tmp_path / 'hyp_w.yaml'
+    hp.write_text(yaml.safe_dump(hyp))
+    run, log = train(root, paths['mixed'], 'warm', epochs=3, hyp=hp)  # epoch_size 16, batch 4: 4 batches an epoch
+    nb, lr0, lrf, E = 4, hyp['lr0'], hyp['lrf'], 3
+    assert '4 iterations = 1.00 epochs of 4 batches' in log
+    lf = lambda x: ((1 - math.cos(x * math.pi / E)) / 2) * (lrf - 1) + 1  # noqa: E731 (one_cycle)
+    lr = logged_lrs(run)
+    ni = nb - 1  # epoch 0's last batch, inside warmup: interpolated from the start values to lr0 * lf(0)
+    for g in range(3):
+        start = 0.1 if g == 2 else 0.0
+        assert lr[g][0] == pytest.approx(start + ni / nb * (lr0 * lf(0) - start), rel=1e-5), g
+        # transition: warmup ends at epoch 1's first batch with lr0 * lf(1), kept to the epoch's end; then the
+        # scheduler's value set at the previous epoch's end (lr0 * lf(epoch - 1), upstream's one-epoch lag)
+        assert lr[g][1] == pytest.approx(lr0 * lf(1), rel=1e-5) and lr[g][2] == pytest.approx(lr0 * lf(1), rel=1e-5)
+    legacy, log = train(root, paths['mixed'], 'warm_legacy', epochs=3)
+    assert 'raised to the warmup_min_iters floor' in log
+    lr = logged_lrs(legacy)
+    assert lr[1][2] == pytest.approx((3 * nb - 1) / 1000 * lr0 * lf(2), rel=1e-5)  # still warming up: 11 of 1000
