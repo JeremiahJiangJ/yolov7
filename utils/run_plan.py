@@ -49,6 +49,21 @@ class Startup:
     replay_epoch: int = None
 
 
+def validation_setup(fit_val, policy, source_val, testloader, fit_name, opt, smoothing, batch_size):
+    """How validation will pick best.pt: the val sets (those deciding fitness, with their weights under val_policy, and
+    those reported only), how their fitness is combined, the metric weights, smoothing and patience."""
+    fit_sets = fit_val or [(fit_name, testloader)]
+    w = policy.source_weights({n: len(ld.dataset) for n, ld in fit_val}) if policy else [None]
+    return {'combine': policy.combine if policy else 'single val set',
+            'sets': [{'name': n, 'images': len(ld.dataset), 'weight': None if x is None else float(x),
+                      'decides_fitness': True} for (n, ld), x in zip(fit_sets, w)] +
+                    [{'name': n, 'images': len(ld.dataset), 'weight': None, 'decides_fitness': False}
+                     for n, ld in source_val],
+            'metric_weights': [float(x) for x in opt.fitness_metric_weights],
+            'area_weights': opt.fitness_area_weights, 'smoothing': smoothing, 'patience': opt.patience,
+            'patience_after_window': opt.patience_after_window, 'batch_size': batch_size}
+
+
 def effective_settings(st):
     """The settings as constructed (inspected, not forecast)."""
     opt, hyp = st.opt, st.hyp
@@ -134,7 +149,7 @@ def write_report(st):
 
 
 def summary_text(st, eff, fc, warnings):
-    b, wd, wu, sc, lg = eff['batch'], eff['weight_decay'], eff['warmup'], eff['schedule'], eff['loss_gains']
+    b, wd, sc, lg = eff["batch"], eff["weight_decay"], eff["schedule"], eff["loss_gains"]
     lines = [f'dry run: {st.opt.save_dir}', '',
              'INSPECTED (the objects training would use)',
              f'  optimizer {eff["optimizer"]}; batch {b["global"]} ({b["processes"]} process(es) x {b["per_process"]}), '

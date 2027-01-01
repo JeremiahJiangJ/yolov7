@@ -40,7 +40,7 @@ from utils.general import labels_to_class_weights, increment_path, labels_to_ima
     check_requirements, print_mutation, set_logging, colorstr
 from utils.google_utils import attempt_download
 from utils.run_log import RunTimer, save_data_yaml
-from utils.run_plan import Startup, write_report
+from utils.run_plan import Startup, validation_setup, write_report
 from utils.train_settings import accumulation, effective_weight_decay, loss_gains, lr_lambda, optimizer_overrides, \
     warmup_iterations, warmup_message, warmup_step
 from utils.metrics import area_fitness, area_bins, class_frames, combine_fitness, pooled_metrics, \
@@ -678,17 +678,9 @@ def train(hyp, opt, device, tb_writer=None):
     compute_loss_ota = ComputeLossOTA(model)  # init loss class
     compute_loss = ComputeLoss(model)  # init loss class
     if opt.dry_run:  # everything is built as for training: describe it and stop (utils/run_plan.py)
-        fit_sets = fit_val or [((mixed.fitness_sources[0].name if mixed else 'val'), testloader)]
-        w = fit_val_policy.source_weights({n: len(ld.dataset) for n, ld in fit_val}) if fit_val_policy else [None]
-        validation = {
-            'combine': fit_val_policy.combine if fit_val_policy else 'single val set',
-            'sets': [{'name': n, 'images': len(ld.dataset), 'weight': None if x is None else float(x),
-                      'decides_fitness': True} for (n, ld), x in zip(fit_sets, w)] +
-                    [{'name': n, 'images': len(ld.dataset), 'weight': None, 'decides_fitness': False}
-                     for n, ld in source_val],
-            'metric_weights': [float(x) for x in (opt.fitness_metric_weights or DEFAULT_FITNESS_WEIGHTS)],
-            'area_weights': opt.fitness_area_weights, 'smoothing': k_smooth if smoother else 0,
-            'patience': opt.patience, 'patience_after_window': opt.patience_after_window, 'batch_size': val_bs}
+        validation = validation_setup(fit_val, fit_val_policy, source_val, testloader,
+                                      mixed.fitness_sources[0].name if mixed else 'val', opt,
+                                      k_smooth if smoother else 0, val_bs)
         logger.info(colorstr('dry run: ') + write_report(Startup(
             opt=opt, hyp=hyp, optimizer=optimizer, scheduler=scheduler, lf=lf, nb=nb, nw=nw, nw_requested=nw_req,
             nw_why=nw_why, start_epoch=start_epoch, epochs=epochs, accumulate=accumulate, nl=nl, nc=nc, imgsz=imgsz,

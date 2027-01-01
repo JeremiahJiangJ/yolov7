@@ -19,16 +19,16 @@ def accumulation(total_batch_size):
 
 
 def effective_weight_decay(hyp, total_batch_size, accumulate):
-    """Weight decay of the decayed group (conv / linear weights; biases and BatchNorm get none). Upstream scales it by
-    the images per optimizer update: weight_decay x batch x accumulate / 64. hyp keys, both optional:
-    weight_decay_scaling (effective_batch: that scaling, the default; fixed: weight_decay as given) and
-    weight_decay_reference_batch (default 64). Returns (value, log message)."""
-    base = hyp['weight_decay']
+    """(weight decay of the decayed group, log line). hyp weight_decay_scaling: effective_batch (default, upstream):
+    weight_decay x global batch x accumulation / weight_decay_reference_batch (default 64, upstream's nominal batch);
+    fixed: weight_decay as given. Biases and BatchNorm weights are never decayed."""
     mode = hyp.get('weight_decay_scaling', 'effective_batch')
-    assert mode in ('effective_batch', 'fixed'), f'weight_decay_scaling must be effective_batch or fixed, got {mode}'
+    assert mode in ('effective_batch', 'fixed'), f'weight_decay_scaling must be effective_batch or fixed, got {mode!r}'
+    base = hyp['weight_decay']
     if mode == 'fixed':
-        return base, f'weight_decay = {base} (fixed: weight_decay_scaling) on conv / linear weights; biases, BN: 0'
+        return base, f'weight decay {base:g} (weight_decay_scaling: fixed) on conv / linear weights; biases, BN: 0'
     ref = hyp.get('weight_decay_reference_batch', NBS)
+    assert ref > 0, f'weight_decay_reference_batch must be > 0, got {ref}'
     wd = base * (total_batch_size * accumulate / ref)  # (the same float operations as upstream)
     return wd, (f'Scaled weight_decay = {wd} (weight_decay {base:g} x batch {total_batch_size} x accumulate '
                 f'{accumulate} / {ref}) on conv / linear weights; biases, BN: 0')
