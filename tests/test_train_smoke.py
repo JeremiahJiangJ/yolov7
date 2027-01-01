@@ -786,7 +786,7 @@ def test_test_py_without_torch_jit_trace(data, tmp_path):
     root, paths = data
     run, _ = train(root, paths['plain'], 'notrace_src', epochs=1)
     wrapper = ("import runpy, sys, torch\n"
-               "del torch.jit.trace\n"
+               "if hasattr(torch.jit, 'trace'):\n    del torch.jit.trace  # (newer PyTorch: already gone)\n"
                "sys.argv = ['test.py'] + sys.argv[1:]\n"
                "runpy.run_path('test.py', run_name='__main__')\n")
     args = ['--weights', str(run / 'weights' / 'last.pt'), '--data', str(paths['plain']), '--img-size', '160',
