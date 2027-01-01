@@ -31,7 +31,10 @@ def base_root(tmp_path_factory):
     if shutil.which('git') is None:
         pytest.skip('git not available')
     if subprocess.run(['git', 'cat-file', '-e', f'{BASE}^{{commit}}'], cwd=ROOT).returncode:
-        pytest.skip(f'baseline {BASE} not in this repository')
+        msg = f'baseline {BASE} not in this repository (a shallow clone? git fetch --unshallow)'
+        if os.environ.get('CI'):  # CI must run the comparison, not skip it
+            pytest.fail(msg)
+        pytest.skip(msg)
     wt = tmp_path_factory.mktemp('parity') / 'base'
     subprocess.run(['git', 'worktree', 'add', '--detach', str(wt), BASE], cwd=ROOT, check=True, capture_output=True)
     yield wt

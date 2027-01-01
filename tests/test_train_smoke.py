@@ -508,14 +508,23 @@ def fake(*a, **k):  # validation n (of `per` an epoch, fitness first): fitness s
     v = scores[n // per] if n // per < len(scores) else 0.0
     return (v, v, v, v, 0.0, 0.0, 0.0), np.zeros(1), (0.0, 0.0, 0.0), []
 test.test = fake
+import torch
+save, saves, crash_save = torch.save, [0], int(os.environ.get('CRASH_SAVE', -1))
+def killed_save(obj, f, *a, **k):  # save n to last.pt dies before writing (the OOM killer): 2e+1 = epoch e's final one
+    if str(f).endswith('last.pt'):
+        saves[0] += 1
+        if saves[0] - 1 == crash_save:
+            os._exit(137)
+    return save(obj, f, *a, **k)
+torch.save = killed_save
 sys.argv = json.loads(os.environ['ARGV'])
 runpy.run_path('train.py', run_name='__main__')
 """
 
 
-def run_scripted(argv, scores, crash=-1, per=1):
+def run_scripted(argv, scores, crash=-1, per=1, crash_save=-1):
     import json
-    env = {**os.environ, 'SCORES': json.dumps(scores), 'CRASH': str(crash), 'PER': str(per),
+    env = {**os.environ, 'SCORES': json.dumps(scores), 'CRASH': str(crash), 'PER': str(per), 'CRASH_SAVE': str(crash_save),
            'ARGV': json.dumps(['train.py', *argv])}
     r = subprocess.run([sys.executable, '-c', SCRIPTED], capture_output=True, text=True, cwd=ROOT, env=env,
                        timeout=1200)
@@ -580,3 +589,212 @@ def test_recover_validation_after_a_crash_during_validation(data, crash_epoch, s
     code, log = run_scripted(['--resume', str(run / 'weights' / 'last.pt'), '--recover-validation'], [])
     assert code == 0 and 'this run already finished' in log
     shutil.rmtree(root / 'runs' / f'rv_ref{crash_epoch}{yml}', ignore_errors=True)
+
+
+HELD = """
+import gc, json, os, runpy, sys, weakref
+import numpy as np
+import torch
+import utils.torch_utils as tu
+import test
+refs, load = [], tu.torch_load
+def tracked(*a, **k):  # weak references to every model a checkpoint load brings in
+    ck = load(*a, **k)
+    if isinstance(ck, dict):
+        refs.extend(weakref.ref(v) for v in ck.values() if isinstance(v, torch.nn.Module))
+    return ck
+tu.torch_load = tracked
+def fake(*a, **k):  # at each epoch's validation: how many of them are still alive
+    gc.collect()
+    print('HELD', sum(r() is not None for r in refs), 'OF', len(refs), flush=True)
+    return (0.1, 0.1, 0.1, 0.1, 0.0, 0.0, 0.0), np.zeros(1), (0.0, 0.0, 0.0), []
+test.test = fake
+sys.argv = json.loads(os.environ['ARGV'])
+runpy.run_path('train.py', run_name='__main__')
+"""
+
+
+def test_checkpoint_models_are_released_after_startup(data, tmp_path):
+    """No model from the loaded checkpoint stays referenced during training, on every path: a stripped checkpoint
+    (fine-tuning), a mid-run checkpoint as --weights (legacy, --fresh-start, --fresh-start --transfer-head) and
+    --resume."""
+    import json
+    import shutil
+    root, paths = data
+    src, _ = train(root, paths['plain'], 'held_src', '--save-period', '1', epochs=2)
+    mid = tmp_path / 'mid.pt'
+    shutil.copy2(src / 'weights' / 'epoch_000.pt', mid)
+    base = ['--cfg', '', '--data', str(paths['plain']), '--hyp', 'data/hyp.scratch.tiny.yaml', '--epochs', '2',
+            '--batch-size', '4', '--img-size', '160', '160', '--device', 'cpu', '--workers', '0', '--project',
+            str(root / 'runs'), '--exist-ok', '--seed', '0']
+    cases = {'stripped': ['--weights', str(src / 'weights' / 'best.pt')],
+             'legacy': ['--weights', str(mid)],
+             'fresh': ['--weights', str(mid), '--fresh-start'],
+             'fresh_head': ['--weights', str(mid), '--fresh-start', '--transfer-head']}
+    for name, args in cases.items():
+        env = {**os.environ, 'ARGV': json.dumps(['train.py', *base, *args, '--name', f'held_{name}'])}
+        r = subprocess.run([sys.executable, '-c', HELD], capture_output=True, text=True, cwd=ROOT, env=env,
+                           timeout=900)
+        held = [ln for ln in r.stdout.splitlines() if ln.startswith('HELD')]
+        assert r.returncode == 0 and held, name + r.stdout[-2000:] + r.stderr[-2000:]
+        assert all(ln.split()[1] == '0' for ln in held) and int(held[0].split()[3]) >= 1, (name, held)
+    # --resume: from the mid-run checkpoint of a run killed after epoch 0
+    run = root / 'runs' / 'held_resume'
+    shutil.copytree(src, run, dirs_exist_ok=True)
+    shutil.copy2(run / 'weights' / 'epoch_000.pt', run / 'weights' / 'last.pt')
+    env = {**os.environ, 'ARGV': json.dumps(['train.py', '--resume', str(run / 'weights' / 'last.pt')])}
+    r = subprocess.run([sys.executable, '-c', HELD], capture_output=True, text=True, cwd=ROOT, env=env, timeout=900)
+    held = [ln for ln in r.stdout.splitlines() if ln.startswith('HELD')]
+    assert r.returncode == 0 and held and all(ln.split()[1] == '0' for ln in held), r.stdout[-2000:] + r.stderr[-2000:]
+
+
+def test_fresh_start_transfer_head_uses_the_ema(data, tmp_path):
+    """--fresh-start --transfer-head: the head (and class names) come from the checkpoint's EMA, like the rest of the
+    weights, not its raw model: made different on purpose, with classes reordered by the data yaml; the result equals
+    --transfer-head from the same checkpoint stripped (whose model is that EMA)."""
+    import shutil
+    import torch
+    sys.path.insert(0, str(ROOT))
+    from utils.general import strip_optimizer
+    root, paths = data
+    src, _ = train(root, paths['plain'], 'th_src', '--save-period', '1', epochs=2)
+    ck = torch.load(src / 'weights' / 'epoch_000.pt', map_location='cpu', weights_only=False)
+    with torch.no_grad():  # raw model != EMA, in the head most of all
+        for p in ck['model'].parameters():
+            p.add_(1.0)
+    mid = tmp_path / 'mid.pt'
+    torch.save(ck, mid)
+    stripped = tmp_path / 'stripped.pt'
+    strip_optimizer(str(mid), str(stripped))
+    d = yaml.safe_load(paths['plain'].read_text())
+    n = list(d['names'])
+    d['names'] = n[::-1]  # reordered: the head is mapped class by class, by name
+    yml = tmp_path / 'rev.yaml'
+    yml.write_text(yaml.safe_dump(d))
+    a, _ = train(root, yml, 'th_fresh', '--weights', str(mid), '--cfg', '', '--fresh-start', '--transfer-head',
+                 epochs=1)
+    b, _ = train(root, yml, 'th_ref', '--weights', str(stripped), '--cfg', '', '--transfer-head', epochs=1)
+    init_a = torch.load(a / 'weights' / 'init.pt', map_location='cpu', weights_only=False).state_dict()
+    init_b = torch.load(b / 'weights' / 'init.pt', map_location='cpu', weights_only=False).state_dict()
+    assert all(torch.equal(init_a[k], init_b[k]) for k in init_a)
+    shutil.rmtree(a), shutil.rmtree(b)
+
+
+def test_restored_optimizer_groups_override_the_hyp(data, tmp_path):
+    """--weights with a mid-run checkpoint (legacy) and a different lr0: the warning names it; warmup rises to the
+    checkpoint's initial_lr (the same learning rates as with the checkpoint's own lr0); with no warmup left the first
+    epoch uses the checkpoint's last lr and, after the first scheduler step, the hyp's lr0. --fresh-start: no warning."""
+    import math
+    root, paths = data
+    src, _ = train(root, paths['plain'], 'lr_src', '--save-period', '1', epochs=3)
+    mid = str(src / 'weights' / 'epoch_000.pt')
+    hyp = yaml.safe_load((ROOT / 'data' / 'hyp.scratch.tiny.yaml').read_text())
+    lr_old, lrf, E = hyp['lr0'], hyp['lrf'], 3
+    hb = tmp_path / 'hyp_b.yaml'
+    hb.write_text(yaml.safe_dump({**hyp, 'lr0': lr_old / 10}))
+    hn = tmp_path / 'hyp_nowarm.yaml'
+    hn.write_text(yaml.safe_dump({**hyp, 'lr0': lr_old / 10, 'warmup_epochs': 0, 'warmup_min_iters': 0}))
+    w = ['--weights', mid, '--cfg', '']
+    ra, _ = train(root, paths['plain'], 'lr_a', *w, epochs=E)
+    rb, log = train(root, paths['plain'], 'lr_b', *w, epochs=E, hyp=hb)
+    assert 'differ from this run\'s hyp' in log and f'initial_lr {lr_old:.4g} from the checkpoint' in log
+    assert logged_lrs(rb) == logged_lrs(ra)  # inside warmup: the checkpoint's initial_lr, whatever the hyp says
+    rn, _ = train(root, paths['plain'], 'lr_n', *w, epochs=E, hyp=hn)
+    lf = lambda x: ((1 - math.cos(x * math.pi / E)) / 2) * (lrf - 1) + 1  # noqa: E731 (one_cycle)
+    lr = logged_lrs(rn)  # epochs 1 and 2 trained
+    for g in range(3):
+        assert lr[g][0] == pytest.approx(lr_old * lf(0), rel=1e-5)  # the checkpoint's last lr (its scheduler's lf(0))
+        assert lr[g][1] == pytest.approx(lr_old / 10 * lf(1), rel=1e-5)  # the hyp's lr0 from the first step on
+    _, log = train(root, paths['plain'], 'lr_f', *w, '--fresh-start', epochs=E, hyp=hb)
+    assert 'differ from this run\'s hyp' not in log
+
+
+def test_resume_warns_when_the_hyp_file_changed(data, tmp_path):
+    """--resume reads the hyp file by its path: unchanged, no warning and hyp.yaml as it was; edited, a warning
+    naming the changed keys, hyp.yaml kept as the run started and the new one saved beside it."""
+    import shutil
+    root, paths = data
+    hyp = tmp_path / 'hyp.yaml'
+    shutil.copy2(ROOT / 'data' / 'hyp.scratch.tiny.yaml', hyp)
+    src, _ = train(root, paths['plain'], 'hr_src', '--save-period', '1', epochs=3, hyp=hyp)
+    original = (src / 'hyp.yaml').read_text()
+    shutil.copy2(src / 'weights' / 'epoch_000.pt', src / 'weights' / 'last.pt')
+    resume = lambda: subprocess.run([sys.executable, 'train.py', '--resume', str(src / 'weights' / 'last.pt')],  # noqa: E731
+                                    capture_output=True, text=True, cwd=ROOT, timeout=900)
+    r = resume()
+    assert r.returncode == 0 and 'changed since this run started' not in r.stdout + r.stderr
+    assert (src / 'hyp.yaml').read_text() == original
+    shutil.copy2(src / 'weights' / 'epoch_000.pt', src / 'weights' / 'last.pt')
+    h = yaml.safe_load(hyp.read_text())
+    h['mosaic'] = 0.5
+    hyp.write_text(yaml.safe_dump(h))
+    r = resume()
+    out = r.stdout + r.stderr
+    assert r.returncode == 0 and 'changed since this run started' in out and 'mosaic 1.0 -> 0.5' in out, out[-3000:]
+    assert (src / 'hyp.yaml').read_text() == original and list(src.glob('hyp.resumed_*.yaml'))
+
+
+def test_recover_validation_after_a_kill_before_last_pt(data):
+    """Killed after epoch e's validation was logged (per-source rows, the smoothing window) and best.pt / the window
+    candidates saved, but before last.pt was replaced: last.pt still records the validation as pending, so
+    --recover-validation redoes it; the logged rows of epoch e are removed first, so each appears once, and logs,
+    windows and best.pt match the uninterrupted run."""
+    root, paths = data
+    e, scores = 2, [0.1, 0.5, 0.9, 0.1]
+    args = lambda name: ['--weights', '', '--cfg', 'cfg/training/yolov7-tiny.yaml', '--data', str(paths['mixed']),  # noqa: E731
+                         '--hyp', 'data/hyp.scratch.tiny.yaml', '--epochs', '4', '--batch-size', '4', '--img-size',
+                         '160', '160', '--device', 'cpu', '--workers', '0', '--project', str(root / 'runs'), '--name',
+                         name, '--exist-ok', '--seed', '0', '--fitness-smooth', '2']
+    code, log = run_scripted(args('kb_ref'), scores, per=2)
+    assert code == 0 and picked(log) == 2
+    ref = root / 'runs' / 'kb_ref'
+    code, _ = run_scripted(args('kb_run'), scores, per=2, crash_save=2 * e + 1)
+    assert code == 137
+    run = root / 'runs' / 'kb_run'
+    assert sum(ln.split()[0] == str(e) for ln in (run / 'fitness_smooth.txt').read_text().splitlines()) == 1
+    code, log = run_scripted(['--resume', str(run / 'weights' / 'last.pt'), '--recover-validation'], scores[e:], per=2)
+    assert code == 0 and 'validating it now' in log and 'removed' in log and picked(log) == 2, log[-3000:]
+    for f in ('source_results.txt', 'fitness_smooth.txt'):
+        assert (run / f).read_text() == (ref / f).read_text(), f
+    # results.txt: the validation columns (training losses after a resume differ slightly: it reloads FP16 weights)
+    col = lambda r: [ln.split()[-5] for ln in (r / 'results.txt').read_text().splitlines()]  # noqa: E731
+    assert col(run) == col(ref) and len(col(run)) == 4
+
+
+def test_val_start_comparison_survives_resume(data):
+    """--val-start, killed mid-run and resumed: the starting weights are not validated again, the final comparison
+    uses the fitness measured at the start (kept in the checkpoint at full precision) and is written once."""
+    root, paths = data
+    args = ['--weights', '', '--cfg', 'cfg/training/yolov7-tiny.yaml', '--data', str(paths['plain']), '--hyp',
+            'data/hyp.scratch.tiny.yaml', '--epochs', '4', '--batch-size', '4', '--img-size', '160', '160', '--device',
+            'cpu', '--workers', '0', '--project', str(root / 'runs'), '--name', 'vs_resume', '--exist-ok', '--seed',
+            '0', '--val-start']
+    scores = [0.123456789, 0.2, 0.3, 0.4, 0.5]  # the start, then epochs 0-3
+    code, _ = run_scripted(args, scores, crash=2)  # the start, epoch 0, then killed validating epoch 1
+    assert code == 137
+    run = root / 'runs' / 'vs_resume'
+    code, log = run_scripted(['--resume', str(run / 'weights' / 'last.pt')], scores[3:])  # epochs 2, 3
+    assert code == 0, log[-3000:]
+    text = (run / 'val_start.txt').read_text()
+    assert text.count('end of run:') == 1 and text.count('(none: random init)') == 1
+    assert 'starting weights 0.1235' in text and 'difference +0.3765' in text, text  # best epoch 3: 0.5 - 0.123...
+
+
+def test_test_py_without_torch_jit_trace(data, tmp_path):
+    """PyTorch releases without torch.jit.trace: test.py (traced by default) evaluates untraced, with a warning, and
+    gets the same metrics as --no-trace. Where tracing exists, the default traced path is what the other tests run."""
+    root, paths = data
+    run, _ = train(root, paths['plain'], 'notrace_src', epochs=1)
+    wrapper = ("import runpy, sys, torch\n"
+               "del torch.jit.trace\n"
+               "sys.argv = ['test.py'] + sys.argv[1:]\n"
+               "runpy.run_path('test.py', run_name='__main__')\n")
+    args = ['--weights', str(run / 'weights' / 'last.pt'), '--data', str(paths['plain']), '--img-size', '160',
+            '--batch-size', '4', '--device', 'cpu', '--task', 'val', '--project', str(tmp_path), '--exist-ok']
+    a = subprocess.run([sys.executable, '-c', wrapper, *args, '--name', 'a'], capture_output=True, text=True, cwd=ROOT,
+                       timeout=600)
+    assert a.returncode == 0 and 'no torch.jit.trace' in a.stdout, a.stdout[-2000:] + a.stderr[-2000:]
+    b = subprocess.run([sys.executable, 'test.py', *args, '--name', 'b', '--no-trace'], capture_output=True, text=True,
+                       cwd=ROOT, timeout=600)
+    metrics = lambda out: [ln for ln in out.splitlines() if ln.strip().startswith('all')]  # noqa: E731
+    assert b.returncode == 0 and metrics(a.stdout) == metrics(b.stdout) and metrics(a.stdout)

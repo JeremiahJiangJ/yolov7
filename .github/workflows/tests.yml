@@ -13,6 +13,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tests/test_parity.py compares against a baseline commit (a missing one fails the job)
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -23,6 +25,8 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install numpy opencv-python-headless matplotlib Pillow PyYAML requests scipy tqdm pandas seaborn \
             pyarrow tensorboard pytest
+      - name: Versions
+        run: python -c "import sys, torch, torchvision, numpy, cv2; print(sys.version); print('torch', torch.__version__, 'torchvision', torchvision.__version__, 'numpy', numpy.__version__, 'opencv', cv2.__version__)"
       - name: Fast tests
         run: python -m pytest tests -m "not slow" -v --durations=10
       - name: End-to-end train.py / test.py

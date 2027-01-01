@@ -12,7 +12,7 @@ from utils.datasets import LoadStreams, LoadImages
 from utils.general import check_img_size, check_requirements, check_imshow, non_max_suppression, apply_classifier, \
     scale_coords, xyxy2xywh, strip_optimizer, set_logging, increment_path
 from utils.plots import plot_one_box
-from utils.torch_utils import select_device, load_classifier, time_synchronized, TracedModel, torch_load
+from utils.torch_utils import select_device, load_classifier, time_synchronized, TracedModel, torch_load, can_trace
 
 
 def detect(save_img=False):
@@ -35,7 +35,7 @@ def detect(save_img=False):
     stride = int(model.stride.max())  # model stride
     imgsz = check_img_size(imgsz, s=stride)  # check img_size
 
-    if trace:
+    if trace and can_trace():
         model = TracedModel(model, device, opt.img_size)
 
     if half:

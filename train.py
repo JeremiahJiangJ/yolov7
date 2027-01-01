@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime
 import logging
 import math
 import os
@@ -79,6 +80,40 @@ def policy_validation(policy, fit_val, nc, opt, test_kwargs):
         area = []
         fi = combine_fitness([x[3] for x in per], w, policy.combine)
     return results, maps, area, fi, [(x[0], x[1], x[3]) for x in per], w
+
+
+def drop_epoch_rows(save_dir, epoch):
+    """--recover-validation: remove the replayed epoch's rows from the per-epoch logs that validation appends to
+    (written before a kill that left last.pt pending). Only that epoch's rows: any other history is kept as it is.
+    results.txt needs nothing: resume rewrites it from the checkpoint, saved before validating."""
+    for name in ('source_results.txt', 'fitness_smooth.txt'):
+        f = Path(save_dir) / name
+        if f.exists():
+            lines = f.read_text().splitlines(keepends=True)
+            kept = [x for x in lines if not x.split() or x.split()[0].split('/')[0] != str(epoch)]
+            if len(kept) != len(lines):
+                f.write_text(''.join(kept))
+                logger.info(f'--recover-validation: removed {len(lines) - len(kept)} row(s) of epoch {epoch} from '
+                            f'{f.name} (written before the interruption)')
+
+
+def optimizer_overrides(saved, groups):
+    """Optimizer settings a restored checkpoint (--resume, or --weights with a mid-run checkpoint) brings in place of
+    this run's hyp, and when each applies. The scheduler's base rates come from this run's hyp (it is built before the
+    restore), warmup aims at the groups' restored initial_lr, and nothing resets weight decay or betas."""
+    names = {0: 'no-decay weights', 1: 'decayed weights', 2: 'biases'}
+    out = []
+    for j, (a, b) in enumerate(zip(saved, groups)):
+        g = f'  group {j} ({names.get(j, "other")}): '
+        if 'initial_lr' in a and 'initial_lr' in b and not np.isclose(a['initial_lr'], b['initial_lr']):
+            out.append(g + f'initial_lr {a["initial_lr"]:.4g} from the checkpoint, {b["initial_lr"]:.4g} from the hyp '
+                           f'(lr0). Warmup, if any is left, rises to the checkpoint\'s; with none left, the first epoch '
+                           f'uses the checkpoint\'s last lr ({a["lr"]:.4g}). From the end of the epoch in which warmup '
+                           f'ends (the first epoch with none left), the schedule runs on the hyp\'s lr0')
+        for k, what in (('weight_decay', 'weight decay'), ('betas', 'betas')):  # (SGD momentum: warmup sets it)
+            if k in a and k in b and not np.allclose(a[k], b[k]):
+                out.append(g + f'{what} {a[k]} from the checkpoint, used for the whole run; the hyp gives {b[k]}')
+    return out
 
 
 def patience_stop(epoch, best_epoch, patience, smoother=None, after_window=False):
@@ -260,14 +295,27 @@ def train(hyp, opt, device, tb_writer=None):
     results_file = save_dir / 'results.txt'
 
     # Save run settings
-    with open(save_dir / 'hyp.yaml', 'w') as f:
-        yaml.dump(hyp, f, sort_keys=False)
+    hyp_file = save_dir / 'hyp.yaml'
+    if opt.resume and hyp_file.exists() and rank in [-1, 0]:  # resume reads the hyp file by its path, as it is now
+        before = yaml.safe_load(hyp_file.read_text()) or {}
+        diff = {k: (before.get(k), hyp.get(k)) for k in sorted(set(before) | set(hyp)) if before.get(k) != hyp.get(k)}
+        if diff:
+            hyp_file = save_dir / f'hyp.resumed_{datetime.now():%Y%m%d_%H%M%S}.yaml'
+            logger.warning(f'WARNING: {opt.hyp} changed since this run started; the resumed training uses it as it is '
+                           f'now: ' + ', '.join(f'{k} {a} -> {b}' for k, (a, b) in diff.items()) +
+                           f'. hyp.yaml keeps the original; the new one is saved as {hyp_file.name}')
+        else:
+            hyp_file = None
+    if hyp_file is not None:
+        with open(hyp_file, 'w') as f:
+            yaml.dump(hyp, f, sort_keys=False)
     with open(save_dir / 'opt.yaml', 'w') as f:
         yaml.dump(vars(opt), f, sort_keys=False)
     if rank in [-1, 0]:  # the data yaml as used (paths, sources, weights) for bookkeeping
         changed = save_data_yaml(opt.data, save_dir, resume=bool(opt.resume))
         if changed:
-            logger.warning(f'{opt.data} differs from the data.yaml this run started with: saved as {changed}')
+            logger.warning(f'WARNING: {opt.data} differs from the data.yaml this run started with; the resumed training '
+                           f'uses it as it is now. Saved as {changed}')
 
     # Configure
     plots = not opt.evolve  # create plots
@@ -319,16 +367,16 @@ def train(hyp, opt, device, tb_writer=None):
         state_dict = intersect_dicts(state_dict, model.state_dict(), exclude=exclude)  # intersect
         model.load_state_dict(state_dict, strict=False)  # load
         logger.info('Transferred %g/%g items from %s' % (len(state_dict), len(model.state_dict()), weights))  # report
-        old_names = list(getattr(ckpt['model'], 'names', []))
-        if transfer:
+        old_names = list(getattr(src, 'names', []))
+        if transfer:  # the head from the same source as the rest of the weights
             model.names = names
-            cmap = class_map(old_names or [str(i) for i in range(ckpt['model'].model[-1].nc)], list(names),
-                             opt.class_map)
-            logger.info(transfer_head(model, ckpt['model'].float(), cmap, copy_anchors='anchor' not in exclude))
+            cmap = class_map(old_names or [str(i) for i in range(src.model[-1].nc)], list(names), opt.class_map)
+            logger.info(transfer_head(model, src, cmap, copy_anchors='anchor' not in exclude))
         elif not opt.resume and old_names and old_names != list(names):
             logger.warning(f'WARNING: the checkpoint classes {old_names} differ from the data yaml names {list(names)}: '
                            f'its head is ' + ('loaded by class index' if len(old_names) == nc else 'not loaded') +
                            '. --transfer-head copies box / objectness and maps classes by name (--class-map OLD=NEW)')
+        del src, state_dict  # (the checkpoint's model would otherwise stay on the device for the whole run)
     else:
         model = Model(opt.cfg, ch=3, nc=nc, anchors=hyp.get('anchors')).to(device)  # create
     with torch_distributed_zero_first(rank):
@@ -448,6 +496,7 @@ def train(hyp, opt, device, tb_writer=None):
     replay_epoch, pending = None, None  # --recover-validation: an epoch trained but not validated, see below
     ckpt_data_signature = None
     smooth_state = None  # FitnessSmoother state of a resumed run
+    fi_start_saved = None  # --val-start: the starting weights' fitness, kept across --resume
     if pretrained and not opt.resume and ckpt.get('optimizer') is not None:  # a mid-run checkpoint as --weights
         if opt.fresh_start:
             logger.info(f'--fresh-start: {weights} is a mid-run checkpoint (epoch {ckpt["epoch"]}): loaded its EMA '
@@ -460,9 +509,14 @@ def train(hyp, opt, device, tb_writer=None):
     if pretrained and (opt.resume or not opt.fresh_start):
         # Optimizer
         if ckpt['optimizer'] is not None:
+            over = optimizer_overrides(ckpt['optimizer']['param_groups'], optimizer.param_groups)
+            if over and rank in [-1, 0]:
+                logger.warning(f'WARNING: {weights}: its optimizer groups, restored, differ from this run\'s hyp:\n'
+                               + '\n'.join(over))
             optimizer.load_state_dict(ckpt['optimizer'])
             best_fitness = ckpt['best_fitness']
             smooth_state = ckpt.get('fitness_smooth') if opt.resume else None
+            fi_start_saved = ckpt.get('val_start_fitness') if opt.resume else None
 
         # EMA
         if ema and ckpt.get('ema'):
@@ -494,8 +548,8 @@ def train(hyp, opt, device, tb_writer=None):
             logger.info('%s has been trained for %g epochs. Fine-tuning for %g additional epochs.' %
                         (weights, ckpt['epoch'], epochs))
             epochs += ckpt['epoch']  # finetune additional epochs
-
-        del ckpt, state_dict
+    if pretrained:
+        del ckpt  # every path, --fresh-start included
 
     # Image sizes
     gs = max(int(model.stride.max()), 32)  # grid size (max stride)
@@ -694,7 +748,9 @@ def train(hyp, opt, device, tb_writer=None):
         logger.warning(f'every epoch is already trained ({weights} was saved before its final validation, which did '
                        f'not finish): nothing to train; test it with test.py --weights {last}, or resume with '
                        f'--recover-validation to validate the final epoch (so it can be picked for best.pt)')
-    fi_start = None  # --val-start: fitness of the starting weights
+    if replay_epoch is not None and rank in [-1, 0]:  # rows a kill after them left behind: written once, again, below
+        drop_epoch_rows(save_dir, replay_epoch)
+    fi_start = fi_start_saved  # --val-start: fitness of the starting weights (validated once, at the run's start)
     if opt.val_start and rank in [-1, 0] and not opt.resume:
         fi_start = start_evaluation(
             ema.ema, fit_val_policy, fit_val, testloader, nc, opt,
@@ -871,6 +927,7 @@ def train(hyp, opt, device, tb_writer=None):
                         'optimizer': optimizer.state_dict(),
                         'data_signature': data_signature,
                         'fitness_smooth': smoother.state() if smoother is not None else None,
+                        'val_start_fitness': None if fi_start is None else float(fi_start),
                         # saved before validating: what --recover-validation needs to validate this epoch on resume
                         'val_pending': pending_train is not None,
                         'pending_train': pending_train,
@@ -1014,8 +1071,8 @@ def train(hyp, opt, device, tb_writer=None):
             if save_epoch:  # if save
                 ckpt = make_ckpt()
 
-                # Save last, best and delete
-                torch.save(ckpt, last)
+                # Save best, then last (until last.pt is replaced it still records this epoch's validation as
+                # pending, so --recover-validation can redo it after a kill here), and delete
                 if smoother is None:
                     if new_best:
                         torch.save(ckpt, best)
@@ -1023,7 +1080,7 @@ def train(hyp, opt, device, tb_writer=None):
                         torch.save(ckpt, wdir / 'best_{:03d}.pt'.format(epoch))
                 elif validated:  # keep this epoch's checkpoint while a window may still pick it
                     recent.mkdir(exist_ok=True)
-                    shutil.copy2(last, recent / f'epoch_{epoch:03d}.pt')
+                    torch.save(ckpt, recent / f'epoch_{epoch:03d}.pt')
                     if pick is not None:
                         shutil.copy2(recent / f'epoch_{pick:03d}.pt', best)
                         if pick >= 200:
@@ -1032,6 +1089,7 @@ def train(hyp, opt, device, tb_writer=None):
                     for f in recent.glob('epoch_*.pt'):
                         if int(f.stem.split('_')[1]) not in keep:
                             f.unlink()
+                torch.save(ckpt, last)
                 if epoch == 0:
                     torch.save(ckpt, wdir / 'epoch_{:03d}.pt'.format(epoch))
                 elif ((epoch+1) % 25) == 0:

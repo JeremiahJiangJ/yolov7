@@ -380,6 +380,16 @@ def revert_sync_batchnorm(module):
     return module_output
 
 
+def can_trace():
+    """torch.jit.trace exists (newer PyTorch releases drop TorchScript): test.py / detect.py evaluate the model
+    untraced otherwise, with a warning. Same results; tracing only speeds up inference."""
+    if hasattr(torch.jit, 'trace'):
+        return True
+    print(f'WARNING: this PyTorch ({torch.__version__}) has no torch.jit.trace: evaluating the model untraced '
+          f'(as --no-trace)')
+    return False
+
+
 class TracedModel(nn.Module):
 
     def __init__(self, model=None, device=None, img_size=(640,640)): 
