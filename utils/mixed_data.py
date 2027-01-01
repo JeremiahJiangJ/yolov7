@@ -521,8 +521,82 @@ class MixedSourceSampler(Sampler):
                 'stream_len': self.stream_len,
                 'schedule': self.schedule.signature()}
 
+    # Heuristic thresholds of plan() (not calibrated): a source drawn this far from its requested share, or whose
+    # frames are each sampled this often over the run, is pointed out
+    SHARE_DRIFT = 1.25
+    REPEAT_NOTE = 50
+
+    def plan_table(self, epochs, frames_per_sample=None, close_mosaic=0, objects_per_sample=None):
+        """What each source contributes over a run of `epochs` epochs, from the sampler's own integer draws (the
+        per-epoch largest-remainder counts, summed; not a rounded average times the epochs). Per source: frames,
+        requested (the weights' mean share over the run), samples and share (drawn: what training gets),
+        samples_per_frame; with frames_per_sample: frames_per_sample, frames_loaded, frames_share, loads_per_frame,
+        never_loaded (estimated); with objects_per_sample: objects_per_sample, objects, objects_share. See plan()."""
+        draws = self.consumed_before(epochs).astype(float)
+        n_clean = min(max(close_mosaic, 0), epochs)
+        clean = (self.consumed_before(epochs) - self.consumed_before(epochs - n_clean)).astype(float)
+        mos = draws - clean  # samples built with mosaic on
+        total = max(draws.sum(), 1)
+        requested = np.mean([self.schedule(e) for e in range(epochs)], 0) if epochs else np.zeros(len(self.sizes))
+        if frames_per_sample is not None:
+            fps = np.asarray(frames_per_sample, dtype=float)
+            loaded = mos * fps + clean
+        if objects_per_sample is not None:
+            ops = np.asarray(objects_per_sample, dtype=float)  # (k, 2): with mosaic, after close_mosaic
+            objects = mos * ops[:, 0] + clean * ops[:, 1]
+        rows, notes, warnings = [], [], []
+        for k, (n, d, size) in enumerate(zip(self.names, draws, self.sizes)):
+            size = max(size, 1)
+            r = {'source': n, 'frames': int(self.sizes[k]), 'requested': float(requested[k]), 'samples': int(d),
+                 'share': float(d / total), 'samples_per_frame': float(d / size)}
+            shares = []
+            if frames_per_sample is not None:
+                u = loaded[k]
+                rep = self.repeat[k]
+                if rep is None:  # sampled frames cycle through the source
+                    unsampled = max(0.0, 1 - d / size)
+                else:  # a frame with r copies in a pass of L is missed by the first d draws w.p. ~(1 - d / L)^r
+                    unsampled = float(np.mean((1 - min(d / self.stream_len[k], 1.0)) ** rep))
+                # partners (uniform, or by repeat factor) miss a frame w.p. ~exp(-partners / frames)
+                never = unsampled * math.exp(-(u - d) / size)
+                r.update(frames_per_sample=float(fps[k]), frames_loaded=int(u), frames_share=float(u / loaded.sum()),
+                         loads_per_frame=float(u / size), never_loaded=float(never))
+                shares.append(('frames loaded', u / loaded.sum()))
+                if d > 0 and never >= 0.01:
+                    warnings.append(f'~{never:.0%} of {n} (~{int(never * size)} frames) is never loaded in this run')
+            if objects_per_sample is not None:
+                r.update(objects_per_sample=float(ops[k, 0]), objects=int(objects[k]),
+                         objects_share=float(objects[k] / max(objects.sum(), 1)))
+                shares.append(('objects', objects[k] / max(objects.sum(), 1)))
+            rows.append(r)
+            if requested[k] > 0 and d == 0:
+                warnings.append(f'{n} has a positive weight ({requested[k]:.2%} of the draws requested) but gets no '
+                                f'sample in this run: each epoch\'s {self.total} draws are split in whole samples '
+                                f'(largest remainder), and its share rounds to 0 every epoch. Raise its weight or '
+                                f'epoch_size if it should be trained on')
+            elif d > 0 and not 1 / self.SHARE_DRIFT < (d / total) / requested[k] < self.SHARE_DRIFT:
+                warnings.append(f'{n}: {d / total:.2%} of the samples drawn for {requested[k]:.2%} requested (whole '
+                                f'samples per epoch; pointed out beyond {self.SHARE_DRIFT:g}x, a heuristic)')
+            if d / size >= self.REPEAT_NOTE:
+                notes.append(f'{n}: each frame is sampled ~{d / size:.0f} times over the run (pointed out from '
+                             f'{self.REPEAT_NOTE}, a heuristic): augmentation varies the samples, but the content '
+                             f'repeats')
+            if d > 0 and any(not 1 / 1.5 < x / (d / total) < 1.5 for _, x in shares):
+                notes.append(f'{n}: {d / total:.0%} of the training, ' + ', '.join(f'{x:.0%} of the {what}'
+                                                                                   for what, x in shares))
+        if any(' of the training, ' in x for x in notes):
+            notes.insert(0, 'frame / object shares differ from the training shares by 1.5x or more. Smaller frames '
+                            'fill a mosaic with more frames, and object density differs between sources: lower a '
+                            "source's weight if it should count less (the weights set training shares)")
+        return {'epochs': int(epochs), 'samples_per_epoch': int(self.total), 'samples': int(total), 'sources': rows,
+                'notes': notes, 'warnings': warnings}
+
     def plan(self, epochs, frames_per_sample=None, close_mosaic=0, objects_per_sample=None):
-        """What each source contributes over a run of `epochs` epochs.
+        """plan_table() as text: see plan_text()."""
+        return self.plan_text(self.plan_table(epochs, frames_per_sample, close_mosaic, objects_per_sample))
+
+    def plan_text(self, t):
+        """A plan_table() as the data plan logged at the start of training and written to data_plan.txt.
         - training share: share of the training samples. Every sample is one --img-size crop, so this is also the
           share of training pixels and compute. Exact (the draws are fixed in advance); this is what weights set.
         - frames loaded: frames (images of the source) loaded to build its samples: the sampled frame plus its mosaic
@@ -534,59 +608,30 @@ class MixedSourceSampler(Sampler):
         - objects: labelled objects in its training samples, i.e. its share of the supervision.
           objects_per_sample[k] = (with mosaic, after close_mosaic), measured (see measure_sources()).
         Without frames_per_sample / objects_per_sample those columns are left out."""
-        draws = self.consumed_before(epochs).astype(float)
-        n_clean = min(max(close_mosaic, 0), epochs)
-        clean = (self.consumed_before(epochs) - self.consumed_before(epochs - n_clean)).astype(float)
-        mos = draws - clean  # samples built with mosaic on
-        total = max(draws.sum(), 1)
-        lines = [f'{epochs} epochs x {self.total} samples/epoch = {int(total)} training samples '
+        has_frames, has_objects = 'frames_loaded' in t['sources'][0], 'objects' in t['sources'][0]
+        lines = [f'{t["epochs"]} epochs x {t["samples_per_epoch"]} samples/epoch = {t["samples"]} training samples '
                  f'(each one --img-size crop: equal pixels and compute)']
         head = f"  {'source':<14}{'frames':>9}{'training share':>16}{'samples':>10}"
-        if frames_per_sample is not None:
-            fps = np.asarray(frames_per_sample, dtype=float)
-            loaded = mos * fps + clean
+        if has_frames:
             head += f"{'frames/sample':>15}{'frames loaded':>15}{'share':>8}{'loads/frame':>13}{'never loaded':>14}"
-        if objects_per_sample is not None:
-            ops = np.asarray(objects_per_sample, dtype=float)  # (k, 2): with mosaic, after close_mosaic
-            objects = mos * ops[:, 0] + clean * ops[:, 1]
+        if has_objects:
             head += f"{'objects/sample':>16}{'objects':>11}{'share':>8}"
         lines.append(head)
-        notes, warnings = [], []
-        for k, (n, d, size) in enumerate(zip(self.names, draws, self.sizes)):
-            size = max(size, 1)
-            row = f'  {n:<14}{size:>9}{d / total:>16.1%}{int(d):>10}'
-            shares = []
-            if frames_per_sample is not None:
-                u = loaded[k]
-                rep = self.repeat[k]
-                if rep is None:  # sampled frames cycle through the source
-                    unsampled = max(0.0, 1 - d / size)
-                else:  # a frame with r copies in a pass of L is missed by the first d draws w.p. ~(1 - d / L)^r
-                    unsampled = float(np.mean((1 - min(d / self.stream_len[k], 1.0)) ** rep))
-                # partners (uniform, or by repeat factor) miss a frame w.p. ~exp(-partners / frames)
-                never = unsampled * math.exp(-(u - d) / size)
-                row += f'{fps[k]:>15.1f}{int(u):>15}{u / loaded.sum():>8.1%}{u / size:>13.1f}{never:>14.1%}'
-                shares.append(('frames loaded', u / loaded.sum()))
-                if d > 0 and never >= 0.01:
-                    warnings.append(f'~{never:.0%} of {n} (~{int(never * size)} frames) is never loaded in this run')
-            if objects_per_sample is not None:
-                row += f'{ops[k, 0]:>16.1f}{int(objects[k]):>11}{objects[k] / max(objects.sum(), 1):>8.1%}'
-                shares.append(('objects', objects[k] / max(objects.sum(), 1)))
+        for r in t['sources']:
+            row = f'  {r["source"]:<14}{max(r["frames"], 1):>9}{r["share"]:>16.1%}{r["samples"]:>10}'
+            if has_frames:
+                row += (f'{r["frames_per_sample"]:>15.1f}{r["frames_loaded"]:>15}{r["frames_share"]:>8.1%}'
+                        f'{r["loads_per_frame"]:>13.1f}{r["never_loaded"]:>14.1%}')
+            if has_objects:
+                row += f'{r["objects_per_sample"]:>16.1f}{r["objects"]:>11}{r["objects_share"]:>8.1%}'
             lines.append(row)
-            if d > 0 and any(not 1 / 1.5 < x / (d / total) < 1.5 for _, x in shares):
-                notes.append(f'{n}: {d / total:.0%} of the training, ' + ', '.join(f'{x:.0%} of the {what}'
-                                                                                   for what, x in shares))
         for n, rep in zip(self.names, self.repeat):
             if rep is not None:
                 lines.append(f'  {repeat_summary(n, None, rep)}')
-        if objects_per_sample is not None:
+        if has_objects:
             lines.append('  objects/sample: measured on samples built with mosaic on (and separately for the '
                          '--close-mosaic epochs, included in objects)')
-        if notes:
-            notes.insert(0, 'frame / object shares differ from the training shares by 1.5x or more. Smaller frames '
-                            'fill a mosaic with more frames, and object density differs between sources: lower a '
-                            "source's weight if it should count less (the weights set training shares)")
-        return '\n'.join(lines + [f'  NOTE: {x}' for x in notes] + [f'  WARNING: {w}' for w in warnings])
+        return '\n'.join(lines + [f'  NOTE: {x}' for x in t['notes']] + [f'  WARNING: {w}' for w in t['warnings']])
 
     def summary(self, epoch=0):
         count = self.counts(epoch)

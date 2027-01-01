@@ -336,7 +336,10 @@ def test_warmup_iterations():
     """H1: upstream's max(round(warmup_epochs x batches), 1000) without the new keys; the floor and the cap when
     given; no warmup with warmup_epochs 0 and warmup_min_iters 0."""
     sys.path.insert(0, str(ROOT))
-    from train import warmup_iterations as w
+    from utils.train_settings import warmup_iterations
+
+    def w(*a):
+        return warmup_iterations(*a)[0]
     assert w({'warmup_epochs': 3}, 40, 100) == 1000 and w({'warmup_epochs': 3}, 391, 100) == 1173
     assert w({'warmup_epochs': 0}, 40, 100) == 1000  # upstream: the floor even with warmup_epochs 0
     assert w({'warmup_epochs': 3, 'warmup_min_iters': 1000}, 40, 100) == 1000  # explicit legacy value
@@ -347,6 +350,9 @@ def test_warmup_iterations():
     assert w({'warmup_epochs': 3, 'warmup_max_fraction': 0}, 1, 1) == 0  # one-step run: no division by zero
     with pytest.raises(AssertionError, match='warmup_max_fraction'):
         w({'warmup_epochs': 3, 'warmup_max_fraction': 1.5}, 40, 100)
+    assert warmup_iterations({'warmup_epochs': 3}, 40, 100)[1:] == (120, 'floor')
+    assert warmup_iterations({'warmup_epochs': 3, 'warmup_max_fraction': 0.1}, 40, 100)[2] == 'cap'
+    assert warmup_iterations({'warmup_epochs': 3}, 391, 100)[2] == 'requested'
 
 
 def logged_lrs(run):
@@ -389,7 +395,7 @@ def test_effective_weight_decay():
     """H2: upstream's scaling by default (batch 128, accumulate 1: 0.05 -> 0.10), the same with the explicit legacy
     keys, fixed when asked. Global batch 16 / 64 accumulate to 64, so the scaling only shows above 64."""
     sys.path.insert(0, str(ROOT))
-    from train import effective_weight_decay as e
+    from utils.train_settings import effective_weight_decay as e
     acc = lambda b: max(round(64 / b), 1)  # noqa: E731 (train.py's accumulation)
     for b, want in ((16, 0.05), (64, 0.05), (128, 0.10), (256, 0.20)):
         old = 0.05
@@ -798,3 +804,74 @@ def test_test_py_without_torch_jit_trace(data, tmp_path):
                        cwd=ROOT, timeout=600)
     metrics = lambda out: [ln for ln in out.splitlines() if ln.strip().startswith('all')]  # noqa: E731
     assert b.returncode == 0 and metrics(a.stdout) == metrics(b.stdout) and metrics(a.stdout)
+
+
+def test_dry_run_describes_the_training_run(data, tmp_path):
+    """--dry-run builds the same startup as training and writes the plan, nothing else: its forecast learning rates
+    are the ones training then logs (every group, every epoch, across the warmup boundary), its weight decay the one
+    in the optimizer, its data plan the same; no weights, results, TensorBoard or W&B files; refused with --resume."""
+    import json
+    import torch
+    root, paths = data
+    hyp = yaml.safe_load((ROOT / 'data' / 'hyp.scratch.tiny.yaml').read_text())
+    hyp.update(warmup_epochs=1, warmup_min_iters=0)  # 4 batches an epoch: warmup ends in epoch 1
+    hp = tmp_path / 'hyp.yaml'
+    hp.write_text(yaml.safe_dump(hyp))
+    args = ['--adam', '--save-period', '1']
+    plan_dir, log = train(root, paths['mixed'], 'dry', *args, '--dry-run', epochs=3, hyp=hp)
+    assert 'dry run: ' in log and 'INSPECTED' in log and 'FORECAST' in log
+    files = sorted(p.name for p in plan_dir.iterdir())
+    for f in ('effective_hyp.yaml', 'plan.json', 'summary.txt', 'lr_schedule.png', 'data_plan.txt', 'hyp.yaml',
+              'opt.yaml', 'data.yaml'):
+        assert f in files, files
+    assert not {'weights', 'results.txt', 'run_info.yaml', 'epoch_times.txt'} & set(files), files
+    assert not any(f.startswith('events.out') for f in files), files
+    plan = json.loads((plan_dir / 'plan.json').read_text())
+    run, _ = train(root, paths['mixed'], 'dry_then_train', *args, epochs=3, hyp=hp)
+    logged = logged_lrs(run)
+    forecast = plan['forecast']['learning_rate']['epoch_end']
+    for e in range(3):
+        for g in range(3):
+            assert forecast[str(e)][g] == pytest.approx(logged[g][e], rel=1e-6), (e, g)
+    ck = torch.load(run / 'weights' / 'epoch_000.pt', map_location='cpu', weights_only=False)
+    eff = yaml.safe_load((plan_dir / 'effective_hyp.yaml').read_text())
+    assert eff['weight_decay']['decayed_group'] == pytest.approx(ck['optimizer']['param_groups'][1]['weight_decay'])
+    assert [g['weight_decay'] for g in eff['groups']] == [g['weight_decay'] for g in ck['optimizer']['param_groups']]
+    assert eff['optimizer'] == 'AdamW' and eff['warmup']['iterations'] == 4 and eff['warmup']['decided_by'] == 'requested'
+    assert (plan_dir / 'data_plan.txt').read_text() == (run / 'data_plan.txt').read_text()
+    v = plan['effective']['validation']
+    assert v['combine'] == 'single val set' and [x['name'] for x in v['sets'] if x['decides_fitness']] == ['camA']
+    assert any(not x['decides_fitness'] for x in v['sets'])  # camB's val set: reported only
+    r = subprocess.run([sys.executable, 'train.py', '--resume', str(run / 'weights' / 'last.pt'), '--dry-run'],
+                       capture_output=True, text=True, cwd=ROOT, timeout=300)
+    assert r.returncode != 0 and 'describes a new run' in r.stderr
+
+
+def test_dry_run_warnings(data, tmp_path):
+    """The dry run's warnings: a source with a positive weight that gets no sample (largest remainder rounds it to 0
+    every epoch; also warned by training), a run spent entirely in warmup (the legacy 1000-iteration floor on a short
+    run), and the optimizer settings a mid-run checkpoint overrides."""
+    import json
+    root, paths = data
+    d = yaml.safe_load(paths['mixed'].read_text())
+    d.pop('weight_schedule')
+    d['train_sources'] = [{**s, 'weight': 999 if s['name'] == 'camA' else 1} for s in d['train_sources']
+                          if s['name'] != 'sim']
+    yml = tmp_path / 'tiny_share.yaml'
+    yml.write_text(yaml.safe_dump(d))
+    plan_dir, log = train(root, yml, 'dry_warn', '--dry-run', epochs=3)
+    warnings = json.loads((plan_dir / 'plan.json').read_text())['warnings']
+    assert any('camB has a positive weight' in w and 'gets no sample' in w for w in warnings), warnings
+    assert any('covers the whole run' in w for w in warnings), warnings
+    assert 'WARNING: data plan: camB has a positive weight' in log
+    src, _ = train(root, paths['plain'], 'dry_src', '--save-period', '1', epochs=2)
+    hyp = yaml.safe_load((ROOT / 'data' / 'hyp.scratch.tiny.yaml').read_text())
+    hb = tmp_path / 'hyp_b.yaml'
+    hb.write_text(yaml.safe_dump({**hyp, 'lr0': hyp['lr0'] / 10}))
+    plan_dir, _ = train(root, paths['plain'], 'dry_mid', '--weights', str(src / 'weights' / 'epoch_000.pt'), '--cfg',
+                        '', '--dry-run', epochs=3, hyp=hb)
+    plan = json.loads((plan_dir / 'plan.json').read_text())
+    assert plan['effective']['checkpoint']['kind'].startswith('mid-run (epoch 0): training state restored')
+    assert any('initial_lr' in w for w in plan['warnings'])
+    assert plan['effective']['groups'][1]['initial_lr'] == pytest.approx(hyp['lr0'])  # the checkpoint's, restored
+    assert plan['effective']['groups'][1]['scheduler_base_lr'] == pytest.approx(hyp['lr0'] / 10)  # the hyp's

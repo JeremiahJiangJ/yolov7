@@ -37,9 +37,12 @@ from utils.sensor_profile import parse_sensor
 from utils.distill import Distiller
 from utils.general import labels_to_class_weights, increment_path, labels_to_image_weights, init_seeds, \
     fitness, strip_optimizer, get_latest_run, check_dataset, check_file, check_git_status, check_img_size, \
-    check_requirements, print_mutation, set_logging, one_cycle, colorstr
+    check_requirements, print_mutation, set_logging, colorstr
 from utils.google_utils import attempt_download
 from utils.run_log import RunTimer, save_data_yaml
+from utils.run_plan import Startup, write_report
+from utils.train_settings import accumulation, effective_weight_decay, loss_gains, lr_lambda, optimizer_overrides, \
+    warmup_iterations, warmup_message, warmup_step
 from utils.metrics import area_fitness, area_bins, class_frames, combine_fitness, pooled_metrics, \
     DEFAULT_FITNESS_WEIGHTS, FitnessSmoother
 from utils.loss import ComputeLoss, ComputeLossOTA
@@ -97,25 +100,6 @@ def drop_epoch_rows(save_dir, epoch):
                             f'{f.name} (written before the interruption)')
 
 
-def optimizer_overrides(saved, groups):
-    """Optimizer settings a restored checkpoint (--resume, or --weights with a mid-run checkpoint) brings in place of
-    this run's hyp, and when each applies. The scheduler's base rates come from this run's hyp (it is built before the
-    restore), warmup aims at the groups' restored initial_lr, and nothing resets weight decay or betas."""
-    names = {0: 'no-decay weights', 1: 'decayed weights', 2: 'biases'}
-    out = []
-    for j, (a, b) in enumerate(zip(saved, groups)):
-        g = f'  group {j} ({names.get(j, "other")}): '
-        if 'initial_lr' in a and 'initial_lr' in b and not np.isclose(a['initial_lr'], b['initial_lr']):
-            out.append(g + f'initial_lr {a["initial_lr"]:.4g} from the checkpoint, {b["initial_lr"]:.4g} from the hyp '
-                           f'(lr0). Warmup, if any is left, rises to the checkpoint\'s; with none left, the first epoch '
-                           f'uses the checkpoint\'s last lr ({a["lr"]:.4g}). From the end of the epoch in which warmup '
-                           f'ends (the first epoch with none left), the schedule runs on the hyp\'s lr0')
-        for k, what in (('weight_decay', 'weight decay'), ('betas', 'betas')):  # (SGD momentum: warmup sets it)
-            if k in a and k in b and not np.allclose(a[k], b[k]):
-                out.append(g + f'{what} {a[k]} from the checkpoint, used for the whole run; the hyp gives {b[k]}')
-    return out
-
-
 def patience_stop(epoch, best_epoch, patience, smoother=None, after_window=False):
     """--patience: stop after `patience` epochs since fitness last improved (best_epoch: -1 before any improvement).
     With smoothing, improving means a better window, and before the first full window best_epoch is still -1, so
@@ -124,44 +108,6 @@ def patience_stop(epoch, best_epoch, patience, smoother=None, after_window=False
     if after_window and smoother is not None and smoother.best is None:
         return False
     return epoch - best_epoch >= patience
-
-
-def effective_weight_decay(hyp, total_batch_size, accumulate):
-    """(weight decay of the decayed group, log line). hyp weight_decay_scaling: effective_batch (default, upstream):
-    weight_decay x global batch x accumulation / weight_decay_reference_batch (default 64, upstream's nominal batch);
-    fixed: weight_decay as given. Biases and BatchNorm weights are never decayed."""
-    mode = hyp.get('weight_decay_scaling', 'effective_batch')
-    assert mode in ('effective_batch', 'fixed'), f'weight_decay_scaling must be effective_batch or fixed, got {mode!r}'
-    base = hyp['weight_decay']
-    if mode == 'fixed':
-        return base, f'weight decay {base:g} (weight_decay_scaling: fixed) on conv / linear weights; biases, BN: 0'
-    ref = hyp.get('weight_decay_reference_batch', 64)
-    assert ref > 0, f'weight_decay_reference_batch must be > 0, got {ref}'
-    wd = base * (total_batch_size * accumulate / ref)  # (the same float operations as upstream)
-    return wd, (f'Scaled weight_decay = {wd} (weight_decay {base:g} x batch {total_batch_size} x accumulate '
-                f'{accumulate} / {ref}) on conv / linear weights; biases, BN: 0')
-
-
-def warmup_iterations(hyp, nb, epochs):
-    """Warmup length in loader iterations (batches; with accumulation, optimizer updates are fewer). Upstream:
-    max(round(warmup_epochs x batches per epoch), 1000). hyp keys, both optional: warmup_min_iters (default 1000,
-    the upstream floor) and warmup_max_fraction (default none: no cap), a cap as a fraction of the run's iterations
-    (epochs x batches per epoch). warmup_epochs 0 with warmup_min_iters 0: no warmup."""
-    req = round(hyp['warmup_epochs'] * nb)
-    floor = int(hyp.get('warmup_min_iters', 1000))
-    assert floor >= 0, f'warmup_min_iters must be >= 0, got {floor}'
-    assert hyp.get('warmup_max_fraction') is None or 0 <= float(hyp['warmup_max_fraction']) <= 1, \
-        f'warmup_max_fraction must be in [0, 1], got {hyp["warmup_max_fraction"]}'
-    nw = max(req, floor)
-    frac = hyp.get('warmup_max_fraction')
-    cap = None if frac is None else math.floor(float(frac) * epochs * nb)
-    if cap is not None:
-        nw = min(nw, cap)
-    why = ('' if nw == req else f' (requested {hyp["warmup_epochs"]:g} epochs = {req}; ' +
-           ('raised to the warmup_min_iters floor' if nw == floor and floor > req else
-            'cut to warmup_max_fraction of the run') + ')')
-    logger.info(colorstr('warmup: ') + f'{nw} iterations = {nw / max(nb, 1):.2f} epochs of {nb} batches' + why)
-    return nw
 
 
 def start_evaluation(model, fit_val_policy, fit_val, testloader, nc, opt, test_kwargs, save_dir, weights):
@@ -289,7 +235,7 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Directories
     wdir = save_dir / 'weights'
-    wdir.mkdir(parents=True, exist_ok=True)  # make dir
+    (save_dir if opt.dry_run else wdir).mkdir(parents=True, exist_ok=True)  # make dir
     last = wdir / 'last.pt'
     best = wdir / 'best.pt'
     results_file = save_dir / 'results.txt'
@@ -337,7 +283,7 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Logging- Doing this before checking the dataset. Might update data_dict
     loggers = {'wandb': None}  # loggers dict
-    if rank in [-1, 0]:
+    if rank in [-1, 0] and not opt.dry_run:
         opt.hyp = hyp  # add hyperparameters
         run_id = torch_load(weights, map_location=device).get('wandb_id') if weights.endswith('.pt') and os.path.isfile(weights) else None
         wandb_logger = WandbLogger(opt, Path(opt.save_dir).stem, run_id, data_dict)
@@ -399,8 +345,7 @@ def train(hyp, opt, device, tb_writer=None):
         distiller.sync_anchors(model)  # pair predictions anchor by anchor; autoanchor is skipped below
 
     # Optimizer
-    nbs = 64  # nominal batch size
-    accumulate = max(round(nbs / total_batch_size), 1)  # accumulate loss before optimizing
+    accumulate = accumulation(total_batch_size)  # batches accumulated per optimizer update
     hyp['weight_decay'], wd_msg = effective_weight_decay(hyp, total_batch_size, accumulate)  # scale weight_decay
     logger.info(wd_msg)
 
@@ -481,12 +426,8 @@ def train(hyp, opt, device, tb_writer=None):
 
     # Scheduler https://arxiv.org/pdf/1812.01187.pdf
     # https://pytorch.org/docs/stable/_modules/torch/optim/lr_scheduler.html#OneCycleLR
-    if opt.linear_lr:
-        lf = lambda x: (1 - x / (epochs - 1)) * (1.0 - hyp['lrf']) + hyp['lrf']  # linear
-    else:
-        lf = one_cycle(1, hyp['lrf'], epochs)  # cosine 1->hyp['lrf']
+    lf = lr_lambda(hyp, epochs, opt.linear_lr)  # cosine 1 -> lrf, or linear
     scheduler = lr_scheduler.LambdaLR(optimizer, lr_lambda=lf)
-    # plot_lr_scheduler(optimizer, scheduler, epochs)
 
     # EMA
     ema = ModelEMA(model) if rank in [-1, 0] else None
@@ -497,6 +438,12 @@ def train(hyp, opt, device, tb_writer=None):
     ckpt_data_signature = None
     smooth_state = None  # FitnessSmoother state of a resumed run
     fi_start_saved = None  # --val-start: the starting weights' fitness, kept across --resume
+    checkpoint = {'weights': weights or None, 'kind': 'none (random init)', 'overrides': []}  # for --dry-run
+    if pretrained:
+        checkpoint['kind'] = ('resume' if opt.resume else
+                              'finished (stripped): weights only' if ckpt.get('optimizer') is None else
+                              f'mid-run (epoch {ckpt["epoch"]}): ' + ('--fresh-start, its EMA weights only'
+                                                                       if opt.fresh_start else 'training state restored'))
     if pretrained and not opt.resume and ckpt.get('optimizer') is not None:  # a mid-run checkpoint as --weights
         if opt.fresh_start:
             logger.info(f'--fresh-start: {weights} is a mid-run checkpoint (epoch {ckpt["epoch"]}): loaded its EMA '
@@ -509,7 +456,8 @@ def train(hyp, opt, device, tb_writer=None):
     if pretrained and (opt.resume or not opt.fresh_start):
         # Optimizer
         if ckpt['optimizer'] is not None:
-            over = optimizer_overrides(ckpt['optimizer']['param_groups'], optimizer.param_groups)
+            over = checkpoint['overrides'] = optimizer_overrides(ckpt['optimizer']['param_groups'],
+                                                                 optimizer.param_groups)
             if over and rank in [-1, 0]:
                 logger.warning(f'WARNING: {weights}: its optimizer groups, restored, differ from this run\'s hyp:\n'
                                + '\n'.join(over))
@@ -524,7 +472,7 @@ def train(hyp, opt, device, tb_writer=None):
             ema.updates = ckpt['updates']
 
         # Results
-        if ckpt.get('training_results') is not None:
+        if ckpt.get('training_results') is not None and not opt.dry_run:
             results_file.write_text(ckpt['training_results'])  # write results.txt
 
         # Multi-source data config the run was started with (compared once the sampler exists)
@@ -566,6 +514,7 @@ def train(hyp, opt, device, tb_writer=None):
         logger.info('Using SyncBatchNorm()')
 
     # Trainloader
+    data_table = None  # multi-source: what each source contributes over the run (sampler.plan_table())
     if mixed:
         dataloader, dataset = create_mixed_dataloader(mixed, imgsz, batch_size, gs, opt, hyp=hyp,
                                                       cache=opt.cache_images, rank=rank, world_size=opt.world_size,
@@ -575,10 +524,13 @@ def train(hyp, opt, device, tb_writer=None):
         data_signature = dataloader.sampler.signature()
         if rank in [-1, 0]:  # how often each source / image is seen over the whole run
             objects = measure_sources(dataset.datasets, seed=data_seed or 0)  # objects per sample, measured
-            plan = dataloader.sampler.plan(epochs, [d.expected_images() for d in dataset.datasets], opt.close_mosaic,
-                                           objects)
+            data_table = dataloader.sampler.plan_table(epochs, [d.expected_images() for d in dataset.datasets],
+                                                       opt.close_mosaic, objects)
+            plan = dataloader.sampler.plan_text(data_table)
             logger.info(colorstr('data plan: ') + plan)
             (save_dir / 'data_plan.txt').write_text(plan + '\n')
+            for w in data_table['warnings']:  # (also in the plan above: repeated where they are seen)
+                logger.warning(f'WARNING: data plan: {w}')
         if opt.resume and ckpt_data_signature not in (None, data_signature):
             logger.warning('WARNING: the train_sources config differs from the one this run was started with, '
                            'resumed training will not draw the data the original run would have')
@@ -685,9 +637,7 @@ def train(hyp, opt, device, tb_writer=None):
                     find_unused_parameters=any(isinstance(layer, nn.MultiheadAttention) for layer in model.modules()))
 
     # Model parameters
-    hyp['box'] *= 3. / nl  # scale to layers
-    hyp['cls'] *= nc / 80. * 3. / nl  # scale to classes and layers
-    hyp['obj'] *= (imgsz / 640) ** 2 * 3. / nl  # scale to image size and layers
+    hyp.update(loss_gains(hyp, nl, nc, imgsz))  # box / cls / obj gains scaled to layers, classes and image size
     hyp['label_smoothing'] = opt.label_smoothing
     model.nc = nc  # attach number of classes to model
     model.hyp = hyp  # attach hyperparameters to model
@@ -696,12 +646,8 @@ def train(hyp, opt, device, tb_writer=None):
     model.names = names
 
     # Start training
-    t0 = time.time()
-    stopped_early = False
-    run_timer = RunTimer(save_dir, opt, torch.cuda.get_device_name(device) if device.type == 'cuda' else device.type,
-                         start_epoch, epochs) if rank in [-1, 0] else None
-    nw = warmup_iterations(hyp, nb, epochs)  # max(warmup_epochs, 1k iterations), see warmup_iterations()
-    # nw = min(nw, (epochs - start_epoch) / 2 * nb)  # limit warmup to < 1/2 of training
+    nw, nw_req, nw_why = warmup_iterations(hyp, nb, epochs)  # max(warmup_epochs, 1k iterations) by default
+    logger.info(colorstr('warmup: ') + warmup_message(hyp, nb, nw, nw_req, nw_why))
     maps = np.zeros(nc)  # mAP per class
     results = (0, 0, 0, 0, 0, 0, 0)  # P, R, mAP@.5, mAP@.5-.95, val_loss(box, obj, cls)
     area_results = []  # per object-area metrics, see --area-int
@@ -731,11 +677,33 @@ def train(hyp, opt, device, tb_writer=None):
     scaler = amp.GradScaler(enabled=cuda)
     compute_loss_ota = ComputeLossOTA(model)  # init loss class
     compute_loss = ComputeLoss(model)  # init loss class
+    if opt.dry_run:  # everything is built as for training: describe it and stop (utils/run_plan.py)
+        fit_sets = fit_val or [((mixed.fitness_sources[0].name if mixed else 'val'), testloader)]
+        w = fit_val_policy.source_weights({n: len(ld.dataset) for n, ld in fit_val}) if fit_val_policy else [None]
+        validation = {
+            'combine': fit_val_policy.combine if fit_val_policy else 'single val set',
+            'sets': [{'name': n, 'images': len(ld.dataset), 'weight': None if x is None else float(x),
+                      'decides_fitness': True} for (n, ld), x in zip(fit_sets, w)] +
+                    [{'name': n, 'images': len(ld.dataset), 'weight': None, 'decides_fitness': False}
+                     for n, ld in source_val],
+            'metric_weights': [float(x) for x in (opt.fitness_metric_weights or DEFAULT_FITNESS_WEIGHTS)],
+            'area_weights': opt.fitness_area_weights, 'smoothing': k_smooth if smoother else 0,
+            'patience': opt.patience, 'patience_after_window': opt.patience_after_window, 'batch_size': val_bs}
+        logger.info(colorstr('dry run: ') + write_report(Startup(
+            opt=opt, hyp=hyp, optimizer=optimizer, scheduler=scheduler, lf=lf, nb=nb, nw=nw, nw_requested=nw_req,
+            nw_why=nw_why, start_epoch=start_epoch, epochs=epochs, accumulate=accumulate, nl=nl, nc=nc, imgsz=imgsz,
+            checkpoint=checkpoint, validation=validation, data_table=data_table,
+            caches=list(dict.fromkeys(str(c) for c in caches)), replay_epoch=replay_epoch)))
+        return None
     logger.info(f'Image sizes {imgsz} train, {imgsz_test} test\n'
                 f'Using {dataloader.num_workers} dataloader workers\n'
                 f'Logging results to {save_dir}\n'
                 f'Starting training for {epochs} epochs...')
     torch.save(model, wdir / 'init.pt')
+    t0 = time.time()
+    stopped_early = False
+    run_timer = RunTimer(save_dir, opt, torch.cuda.get_device_name(device) if device.type == 'cuda' else device.type,
+                         start_epoch, epochs) if rank in [-1, 0] else None
     usage_before = usage_totals(dataset)  # data loader usage counters, reported every epoch
     # source of each image path, to count the samples / objects per source the training loop consumes
     usage_names = dataset.names if mixed else ['train']
@@ -813,14 +781,7 @@ def train(hyp, opt, device, tb_writer=None):
 
             # Warmup
             if nw and ni <= nw:  # (nw 0: no warmup, only with warmup_epochs 0 and warmup_min_iters 0)
-                xi = [0, nw]  # x interp
-                # model.gr = np.interp(ni, xi, [0.0, 1.0])  # iou loss ratio (obj_loss = 1.0 or iou)
-                accumulate = max(1, np.interp(ni, xi, [1, nbs / total_batch_size]).round())
-                for j, x in enumerate(optimizer.param_groups):
-                    # bias lr falls from 0.1 to lr0, all other lrs rise from 0.0 to lr0
-                    x['lr'] = np.interp(ni, xi, [hyp['warmup_bias_lr'] if j == 2 else 0.0, x['initial_lr'] * lf(epoch)])
-                    if 'momentum' in x:
-                        x['momentum'] = np.interp(ni, xi, [hyp['warmup_momentum'], hyp['momentum']])
+                accumulate = warmup_step(optimizer.param_groups, ni, nw, epoch, lf, hyp, total_batch_size)
 
             # Multi-scale
             if opt.multi_scale:
@@ -1290,6 +1251,11 @@ if __name__ == '__main__':
     parser.add_argument('--patience-after-window', action='store_true',
                         help='with --patience and fitness smoothing: count epochs without improvement only once the '
                              'first full window exists (default: from the start, so a run can stop before any window)')
+    parser.add_argument('--dry-run', action='store_true',
+                        help='build everything as for training (data, sampler, optimizer, scheduler, checkpoint '
+                             'restore, validation), write the plan (effective_hyp.yaml, plan.json, summary.txt, '
+                             'lr_schedule.png, data_plan.txt) to runs/plans/<name> (or --project) and exit without '
+                             'training: no weights, TensorBoard or W&B')
     parser.add_argument('--fresh-start', action='store_true',
                         help='--weights from a mid-run (unstripped) checkpoint: load its EMA weights only, with a fresh '
                              'optimizer, EMA, epoch count and best fitness (default: those are restored, as upstream)')
@@ -1330,6 +1296,13 @@ if __name__ == '__main__':
     # Resume
     wandb_run = check_wandb_resume(opt)
     assert not (opt.resume and opt.fresh_start), '--fresh-start goes with --weights; --resume continues a run as it was'
+    if opt.dry_run:  # a new run's startup only: a resumed run is described by its own opt.yaml and checkpoint
+        assert not opt.resume, '--dry-run describes a new run, not --resume (see the run\'s opt.yaml, hyp.yaml)'
+        assert not opt.evolve, '--dry-run is not for --evolve'
+        assert opt.local_rank == -1, '--dry-run runs as one process (not under torch.distributed): the plan is the ' \
+                                     'same apart from the sampler padding each epoch to a multiple of the GPUs'
+        if opt.project == parser.get_default('project'):
+            opt.project = 'runs/plans'  # never in runs/train, next to (or in place of) real experiments
     if opt.resume and not wandb_run:  # resume an interrupted run
         ckpt = opt.resume if isinstance(opt.resume, str) else get_latest_run()  # specified or most recent path
         assert os.path.isfile(ckpt), 'ERROR: --resume checkpoint does not exist'
@@ -1379,7 +1352,7 @@ if __name__ == '__main__':
     logger.info(opt)
     if not opt.evolve:
         tb_writer = None  # init loggers
-        if opt.global_rank in [-1, 0]:
+        if opt.global_rank in [-1, 0] and not opt.dry_run:
             prefix = colorstr('tensorboard: ')
             logger.info(f"{prefix}Start with 'tensorboard --logdir {opt.project}', view at http://localhost:6006/")
             tb_writer = SummaryWriter(opt.save_dir)  # Tensorboard

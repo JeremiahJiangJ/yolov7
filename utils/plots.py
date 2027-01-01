@@ -194,21 +194,30 @@ def plot_images(images, targets, paths=None, fname='images.jpg', names=None, max
     return mosaic
 
 
-def plot_lr_scheduler(optimizer, scheduler, epochs=300, save_dir=''):
-    # Plot LR simulating training for full epochs
-    optimizer, scheduler = copy(optimizer), copy(scheduler)  # do not modify originals
-    y = []
-    for _ in range(epochs):
-        scheduler.step()
-        y.append(optimizer.param_groups[0]['lr'])
-    plt.plot(y, '.-', label='LR')
-    plt.xlabel('epoch')
-    plt.ylabel('LR')
-    plt.grid()
-    plt.xlim(0, epochs)
-    plt.ylim(0)
-    plt.savefig(Path(save_dir) / 'LR.png', dpi=200)
-    plt.close()
+def plot_lr_timeline(timeline, nw, nw_requested, nb, path):
+    """The learning rate of each optimizer group over the run (utils/train_settings.py: lr_timeline(), the training
+    loop's own sequence): warmup shaded, its requested and effective ends marked, x in epochs (iterations / nb)."""
+    ni, lr = timeline['ni'], timeline['lr']
+    if not len(ni):
+        return
+    names = {0: 'no-decay weights (BN, ...)', 1: 'decayed weights (conv)', 2: 'biases'}
+    x = ni / max(nb, 1)
+    fig, ax = plt.subplots(1, 1, figsize=(9, 4.5), tight_layout=True)
+    for j, row in enumerate(lr):
+        ax.plot(x, row, lw=1.5, ls='--' if j == 1 else '-', label=names.get(j, f'group {j}'))
+    if nw:
+        ax.axvspan(x[0], min(nw / nb, x[-1]), color='0.9', zorder=0, label=f'warmup ({nw} iterations)')
+        if nw_requested != nw and nw_requested <= ni[-1]:
+            ax.axvline(nw_requested / nb, color='0.5', ls=':', lw=1, label=f'requested warmup end ({nw_requested})')
+        if nw >= ni[-1]:
+            ax.set_title('the whole run is in warmup', fontsize=10)
+    ax.set_xlabel(f'epoch ({nb} iterations each)')
+    ax.set_ylabel('learning rate')
+    ax.set_ylim(0)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=9)
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
 
 
 def plot_test_txt():  # from utils.plots import *; plot_test()

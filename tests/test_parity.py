@@ -52,11 +52,12 @@ def fx(tmp_path_factory):
              'val_policy': {'sources': ['camA', 'camB'], 'combine': 'geomean', 'weights': {'camA': 2, 'camB': 1},
                             'smooth': 2}}
     target = {'nc': 1, 'names': ['o'], 'train': b, 'val': b}
+    mixed_s5 = {**mixed, 'epoch_size': 128, 'val_policy': {**mixed['val_policy'], 'smooth': 5}}  # 2 batches of 64
     with open(ROOT / 'data' / 'hyp.scratch.adamw.yaml') as f:
         hyp = yaml.safe_load(f)
     with open(ROOT / 'data' / 'hyp.finetune.adamw.yaml') as f:
         hyp_ft = yaml.safe_load(f)
-    files = {'mixed': mixed, 'target': target, 'hyp': hyp, 'hyp_ft': hyp_ft,
+    files = {'mixed': mixed, 'mixed_s5': mixed_s5, 'target': target, 'hyp': hyp, 'hyp_ft': hyp_ft,
              'hyp_legacy': {**hyp, **LEGACY_HYP}, 'hyp_ft_legacy': {**hyp_ft, **LEGACY_HYP}}
     paths = {}
     for k, d in files.items():
@@ -211,3 +212,75 @@ def test_val_start_reports_and_changes_nothing(base_root, fx, generalist):
     ft = run(ROOT, root, 'ft_valstart', *args, '--val-start')
     assert_same_run(run(base_root, root, 'ft_base2', *args), ft)
     assert 'end of run: best.pt = epoch' in (ft / 'val_start.txt').read_text()
+
+
+def test_batch_64_workers_smoothing_5_is_unchanged(base_root, fx):
+    """Accumulation 1 (batch 64: an optimizer update every batch), loader worker processes, smoothing 5 over 6
+    epochs: the same run as the baseline's."""
+    root, p = fx
+    args = ['--weights', '', '--cfg', 'cfg/training/yolov7-tiny.yaml', '--adam', '--epochs', '6', '--data',
+            str(p['mixed_s5']), '--hyp', str(p['hyp']), '--batch-size', '64', '--workers', '2']
+    assert_same_run(run(base_root, root, 'b64_base', *args), run(ROOT, root, 'b64_new', *args))
+
+
+def baseline_lrs(groups, base_lrs, last_epoch, lf, hyp, nb, nw, start_epoch, epochs, total_batch_size):
+    """The learning rates of 3ef5d82's training loop, its code as it was (inline in train.py), on a real optimizer
+    and LambdaLR: warmup interpolation per batch, one scheduler step per epoch."""
+    import numpy as np
+    import torch
+    from torch.optim import lr_scheduler
+    opt = torch.optim.AdamW([{'params': [torch.zeros(1, requires_grad=True)], **g} for g in groups])
+    scheduler = lr_scheduler.LambdaLR(opt, lr_lambda=lf)
+    scheduler.base_lrs = list(base_lrs)
+    for x, g in zip(opt.param_groups, groups):
+        x['lr'], x['initial_lr'] = g['lr'], g['initial_lr']
+    scheduler.last_epoch = last_epoch
+    nbs = 64
+    out = []
+    for epoch in range(start_epoch, epochs):
+        for i in range(nb):
+            ni = i + nb * epoch
+            if ni <= nw:
+                xi = [0, nw]  # x interp
+                accumulate = max(1, np.interp(ni, xi, [1, nbs / total_batch_size]).round())  # noqa: F841
+                for j, x in enumerate(opt.param_groups):
+                    x['lr'] = np.interp(ni, xi, [hyp['warmup_bias_lr'] if j == 2 else 0.0, x['initial_lr'] * lf(epoch)])
+                    if 'momentum' in x:
+                        x['momentum'] = np.interp(ni, xi, [hyp['warmup_momentum'], hyp['momentum']])
+            out.append([float(x['lr']) for x in opt.param_groups])
+        scheduler.step()
+    return np.asarray(out).T
+
+
+@pytest.mark.parametrize('linear', [False, True])
+@pytest.mark.parametrize('restored', [False, True])
+def test_lr_code_matches_the_baseline_loop(linear, restored):
+    """utils/train_settings.py (lr_lambda, warmup_step via lr_timeline: what train.py now runs) against 3ef5d82's
+    inline loop, every group at every iteration of a 60-epoch run of 40 batches: through the 1000-iteration warmup
+    floor, across its end, the scheduler after it, cosine and linear; fresh, and resumed at epoch 30 from restored
+    groups whose initial_lr differs from the scheduler's base."""
+    import numpy as np
+    import torch
+    sys.path.insert(0, str(ROOT))
+    from utils.train_settings import lr_lambda, lr_timeline, warmup_iterations
+    hyp = {'lr0': 0.001, 'lrf': 0.01, 'warmup_epochs': 3, 'warmup_bias_lr': 0.1, 'warmup_momentum': 0.8,
+           'momentum': 0.937}
+    nb, epochs, total = 40, 60, 128
+    nw = warmup_iterations(hyp, nb, epochs)[0]
+    assert nw == 1000
+    lf = lr_lambda(hyp, epochs, linear)
+    start = 30 if restored else 0
+    opt = torch.optim.AdamW([{'params': [torch.zeros(1, requires_grad=True)]} for _ in range(3)], lr=hyp['lr0'],
+                            betas=(hyp['momentum'], 0.999))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lf)
+    if restored:  # as after optimizer.load_state_dict() of a checkpoint trained with lr0 0.01
+        for g in opt.param_groups:
+            g['initial_lr'], g['lr'] = 0.01, 0.01 * lf(start - 1)
+    sched.last_epoch = start - 1
+    groups = [{'lr': g['lr'], 'initial_lr': g['initial_lr']} for g in opt.param_groups]
+    want = baseline_lrs(groups, sched.base_lrs, start - 1, lf, hyp, nb, nw, start, epochs, total)
+    got = lr_timeline(opt, sched, lf, hyp, nb, nw, start, epochs, total)['lr']
+    assert got.shape == want.shape == (3, (epochs - start) * nb)
+    assert np.array_equal(got, want)
+    if not restored:
+        assert np.argmax(want[1]) <= 1000 and want[1, -1] < want[1, 1000] / 10  # warmup, then the schedule decays
