@@ -284,3 +284,19 @@ def test_lr_code_matches_the_baseline_loop(linear, restored):
     assert np.array_equal(got, want)
     if not restored:
         assert np.argmax(want[1]) <= 1000 and want[1, -1] < want[1, 1000] / 10  # warmup, then the schedule decays
+
+
+def test_propose_weights_measure_is_unchanged(base_root, fx, tmp_path):
+    """tools/propose_weights.py --balance-by objects --measure 64 (numeric measurement, the generalist proposal):
+    the same printout and the same proposed yaml as the baseline's."""
+    root, p = fx
+    outs = {}
+    for name, code in (('base', base_root), ('new', ROOT)):
+        (tmp_path / name).mkdir()
+        out = tmp_path / name / 'proposal.yaml'
+        r = subprocess.run([sys.executable, 'tools/propose_weights.py', '--data', str(p['mixed']), '--purpose',
+                            'generalist', '--epochs', '100', '--balance-by', 'objects', '--measure', '64', '--out',
+                            str(out)], capture_output=True, text=True, cwd=code, timeout=900)
+        assert r.returncode == 0, r.stderr[-2000:]
+        outs[name] = (r.stdout.replace(str(out), 'OUT'), yaml.safe_load(out.read_text()))
+    assert outs['new'] == outs['base']

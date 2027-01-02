@@ -50,8 +50,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root
 import utils.general  # noqa: F401 (import order: utils.general before utils.metrics)
 from utils.curated import is_curated
-from utils.mixed_data import (MixedConfig, WeightSchedule, header_frames_per_sample, largest_remainder, list_images,
-                              measure_datasets, measure_sources)
+from utils.mixed_data import (MEASURE_PHASES, MixedConfig, RSE_BANDS, WeightSchedule, header_frames_per_sample,
+                              largest_remainder, list_images, measure_datasets, measure_samples, measurement_stats,
+                              objects_per_sample)
 
 PURPOSES = ('generalist', 'balanced', 'finetune', 'specialist')
 BALANCE_BY = ('samples', 'frames', 'objects')
@@ -121,6 +122,38 @@ def to_weights(shares, ceiling=None):
     return [int(x) // 10 if x % 10 == 0 else int(x) / 10 for x in w]
 
 
+def measurement_report(opt, names, datasets, measured, hyp, beta):
+    """--measure-report: the measurement's uncertainty (utils/mixed_data.py: measurement_stats()) per source and
+    phase, written to opt.measure_report (yaml); returns it as text."""
+    rows = {nm: {p: measurement_stats(*m[p], len(d)) for p in MEASURE_PHASES}
+            for nm, d, m in zip(names, datasets, measured)}
+    report = {'measure': len(measured[0]['mosaic'][0]),
+              'measure_seed': opt.measure_seed, 'hyp': opt.hyp,
+              'augmentation': {k: hyp.get(k) for k in ('mosaic', 'mixup', 'paste_in', 'scale', 'translate')},
+              'weight_uncertainty': f'~ {beta:g} x the mosaic relative standard error (weights ~ 1 / objects per '
+                                    f'sample ^ {beta:g}, to first order)',
+              'sources': rows}
+    Path(opt.measure_report).write_text(yaml.safe_dump(report, sort_keys=False))
+    lines = [f'measurement uncertainty ({report["measure"]} samples per source and phase, seed {opt.measure_seed}, hyp '
+             f'{opt.hyp}: ' + ', '.join(f'{k} {v}' for k, v in report['augmentation'].items()) + ')',
+             f"  {'source':<14}{'phase':<8}{'mean':>7}{'sd':>7}{'rel. SE':>9}{'weight +/-':>12}{'frames seen':>13}"
+             f"{'repeat':>8}  reading"]
+    for nm, ph in rows.items():
+        for p, r in ph.items():
+            rse = '-' if r['rse'] is None else f'{r["rse"]:.1%}'
+            w = '-' if r['rse'] is None or p != 'mosaic' else f'{beta * r["rse"]:.1%}'
+            lines.append(f'  {nm:<14}{p:<8}{r["mean"]:>7.2f}{r["sd"]:>7.2f}{rse:>9}{w:>12}'
+                         f'{r["unique_frames"]:>6} ({r["coverage"]:.0%}){r["repeat_rate"]:>8.0%}  {r["reading"]}')
+    lines += ['  rel. SE: sd / sqrt(samples) / mean, read as ' + ', '.join(
+                  f'<= {x:.0%} {r}' if x != float('inf') else f'above: {r}' for x, r in RSE_BANDS) +
+              ' (heuristics; samples share frames and mosaic partners, which it ignores: compare seeds)',
+              '  weight +/-: the proposal\'s weight uncertainty from it (the mosaic phase decides objects per sample)',
+              '  a larger --measure extends the same samples; --measure-seed draws new ones: repeat with a few seeds '
+              'to see how much the weights actually move',
+              f'  written to {opt.measure_report}']
+    return '\n'.join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Propose train_sources weights for a purpose')
     parser.add_argument('--data', required=True, help='data yaml with train_sources (name, path; weights optional)')
@@ -159,6 +192,14 @@ def main():
     parser.add_argument('--measure', type=int, default=None,
                         help=f'samples built per source to measure objects per sample (default: {MEASURE_DEFAULT} '
                              f'with --balance-by objects, else not measured)')
+    parser.add_argument('--measure-seed', type=int, default=0,
+                        help='seed of the measured samples (default 0, as always; repeat with other seeds to see how '
+                             'much the proposal moves with the measurement)')
+    parser.add_argument('--measure-report', default=None, metavar='FILE',
+                        help='when measuring: write the measurement\'s uncertainty per source and phase (objects per '
+                             'sample: mean, sd, relative standard error; unique primary frames, repeat rate; the '
+                             'weight uncertainty it implies) to FILE (yaml) and print it after the proposal. The '
+                             'proposal itself is unchanged')
     parser.add_argument('--frames', nargs='+', default=None, metavar='NAME=N',
                         help='frame counts instead of scanning the source folders (--balance-by samples only), '
                              'e.g. camA=12285 camB=40048')
@@ -296,7 +337,7 @@ def main():
                                                         f'val:): add one before training, it picks best.pt')
 
     # frames and objects per sample, as training builds the samples
-    fps = ops = None
+    fps = ops = measured = datasets = hyp = None
     if all(f is not None for f in files):
         parsed = copy.deepcopy(data)
         parsed['sampling'] = 'weighted'  # settings only: the weights and target here are placeholders
@@ -313,7 +354,8 @@ def main():
             print(f'measuring objects per sample on {measure} samples per source ...')
             datasets = measure_datasets(cfg, hyp, opt.img_size, keep_cache=opt.keep_cache,
                                         train_cache_path=opt.train_cache_path)
-            ops = np.asarray([m[0] for m in measure_sources(datasets, measure)])
+            measured = measure_samples(datasets, measure, opt.measure_seed)
+            ops = np.asarray([m[0] for m in objects_per_sample(measured)])
             empty = [nm for nm, x in zip(names, ops) if x <= 0]
             if opt.balance_by == 'objects' and empty and opt.object_compensation_power != 0:
                 sys.exit(f'error: --balance-by objects: no objects in the measured samples of {empty} (e.g. background '
@@ -511,6 +553,13 @@ def main():
                     f'{" ".join(sys.argv[1:])}\n')
             yaml.safe_dump(out, f, sort_keys=False, default_flow_style=None)
         print(f'\nwrote {opt.out} (the original comments are not kept)')
+    if opt.measure_report:
+        if measured is None:
+            print('\n--measure-report: nothing measured (--balance-by objects or --measure N measures)')
+        else:
+            beta = (1.0 if opt.object_compensation_power is None else opt.object_compensation_power) \
+                if opt.balance_by == 'objects' else 0.0
+            print('\n' + measurement_report(opt, names, datasets, measured, hyp, beta))
 
 
 if __name__ == '__main__':

@@ -257,3 +257,59 @@ def test_curated_source_counts_and_fingerprints(sources, curated, tmp_path):
     from utils.curated import select
     assert select(cfg.sources[1].curated).fingerprint == src['fingerprint']
     assert select(cfg.sources[1].val).fingerprint == src['val']['fingerprint']
+
+
+def test_measurement_stats():
+    """Mean, sd, relative standard error (sd / sqrt(n) / mean) and its reading; unique primary frames, repeat rate,
+    coverage; a zero mean leaves the relative error undefined. The brief's examples: mean 20, sd 5 over 64 samples is
+    3.1%; mean 2, sd 6 is 37.5%."""
+    import math
+    sys.path.insert(0, str(ROOT))
+    from utils.mixed_data import measurement_stats
+    r = measurement_stats([1, 2, 3, 4], [0, 1, 1, 2], 10)
+    assert r['mean'] == 2.5 and r['sd'] == pytest.approx(math.sqrt(5 / 3))
+    assert r['rse'] == pytest.approx(math.sqrt(5 / 3) / 2 / 2.5)
+    assert (r['unique_frames'], r['repeat_rate'], r['coverage']) == (3, 0.25, 0.3)
+    z = measurement_stats([0, 0, 0], [0, 1, 2], 3)
+    assert z['rse'] is None and z['reading'] == 'zero mean: undefined'
+    assert 5 / 8 / 20 == pytest.approx(0.03125) and 6 / 8 / 2 == pytest.approx(0.375)  # sd / sqrt(64) / mean
+    x = np.r_[np.full(32, 15.0), np.full(32, 25.0)]  # mean 20, sd ~5.04
+    assert measurement_stats(x, range(64), 64)['reading'] == 'stable'
+    y = np.r_[np.zeros(56), np.full(8, 16.0)]  # mean 2, sd ~5.3: ~33%
+    assert measurement_stats(y, range(64), 64)['reading'] == 'check with a larger --measure'
+
+
+def test_measure_report_and_seed(tmp_path):
+    """--measure-report writes the uncertainty and prints it after the proposal, which stays as without it (same
+    printout before the report, same yaml). --measure-seed: 0 is the default; another seed draws other samples,
+    reproducibly. A larger --measure extends the same samples."""
+    from conftest import make_source
+    sys.path.insert(0, str(ROOT))
+    data = {'nc': 1, 'names': ['o'], 'resize': 'native', 'train_sources': [
+        {'name': 'dense', 'path': make_source(tmp_path, 'dense', (320, 320), (60, 60, 60), 6, objects=8, seed=0,
+                                              obj_px=(8, 16)), 'val': '/x'},
+        {'name': 'sparse', 'path': make_source(tmp_path, 'sparse', (320, 320), (60, 60, 60), 6, objects=1, seed=1)}]}
+    p = tmp_path / 'd.yaml'
+    p.write_text(yaml.safe_dump(data))
+    base = ['--purpose', 'generalist', '--epochs', '10', '--balance-by', 'objects', '--measure', '16']
+
+    def run(*args):
+        out = tmp_path / 'out.yaml'
+        r = propose(p, *base, *args, '--out', str(out))
+        return r.stdout, yaml.safe_load(out.read_text())
+    plain, y0 = run()
+    rep = tmp_path / 'report.yaml'
+    with_report, y1 = run('--measure-report', str(rep))
+    assert y1 == y0 and with_report.startswith(plain.rsplit('\nwrote ', 1)[0])
+    assert 'measurement uncertainty (16 samples per source and phase, seed 0' in with_report
+    r = yaml.safe_load(rep.read_text())
+    assert r['measure'] == 16 and r['measure_seed'] == 0 and set(r['sources']) == {'dense', 'sparse'}
+    for ph in r['sources'].values():
+        assert set(ph) == {'mosaic', 'clean'} and ph['mosaic']['samples'] == 16
+        assert ph['mosaic']['rse'] is None or ph['mosaic']['rse'] > 0
+    assert run('--measure-seed', '0') == (plain, y0)  # the default seed
+    s1 = run('--measure-seed', '1', '--measure-report', str(rep))
+    r1 = yaml.safe_load(rep.read_text())
+    assert run('--measure-seed', '1', '--measure-report', str(rep))[1] == s1[1]  # reproducible
+    assert yaml.safe_load(rep.read_text()) == r1
+    assert r1['sources'] != r['sources']  # other samples

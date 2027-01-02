@@ -757,34 +757,73 @@ def usage_report(seen, now, before):
     return '\n'.join(lines)
 
 
-def measure_sources(datasets, n=64, seed=0):
-    """Objects (labels) per training sample of each source, measured on n samples built with mosaic on and n after
-    close_mosaic() (objects per sample depend on object density, frame size, zoom and fg_crop_prob, so they are
-    measured rather than predicted). Leaves the global RNGs, the datasets and their usage counters as they were.
-    Returns [(objects per sample with mosaic, after close_mosaic), ...]."""
+MEASURE_PHASES = ('mosaic', 'clean')
+
+
+def measure_samples(datasets, n=64, seed=0):
+    """Builds n training samples of each source with mosaic on and n after close_mosaic(), and counts their objects
+    (labels that survive augmentation). Sample j of source k in a phase is drawn with stable_hash(seed, 'measure', k,
+    phase, j): a larger n extends the same sequence (its first 64 samples are those of n = 64), another seed draws
+    another one. Leaves the global RNGs, the datasets and their usage counters as they were. Returns per source
+    {phase: (objects per sample, primary frame index per sample)} (int arrays; a mosaic's partner frames are drawn
+    inside the dataset and not recorded)."""
     state = random.getstate(), np.random.get_state()
     out = []
     try:
         for k, d in enumerate(datasets):
-            res = []
-            for phase in ('mosaic', 'clean'):
+            res = {}
+            for phase in MEASURE_PHASES:
                 saved, counters = (d.mosaic, d.hyp), d.stats[0].clone()
                 if phase == 'clean':
                     d.close_mosaic()
-                objects = 0
+                objects, frames = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
                 for j in range(n):
                     h = stable_hash(seed, 'measure', k, phase, j)
                     random.seed(h)
                     np.random.seed(h % 2 ** 32)
-                    objects += len(d[h % len(d)][1])
+                    frames[j] = f = h % len(d)
+                    objects[j] = len(d[f][1])  # (indexed with the Python int, as before)
                 d.mosaic, d.hyp = saved
                 d.stats[0] = counters  # measuring is not training use
-                res.append(objects / n)
-            out.append(tuple(res))
+                res[phase] = (objects, frames)
+            out.append(res)
     finally:
         random.setstate(state[0])
         np.random.set_state(state[1])
     return out
+
+
+def objects_per_sample(samples):
+    """measure_samples() -> [(objects per sample with mosaic, after close_mosaic), ...]."""
+    return [tuple(int(m[p][0].sum()) / len(m[p][0]) for p in MEASURE_PHASES) for m in samples]
+
+
+def measure_sources(datasets, n=64, seed=0):
+    """Objects (labels) per training sample of each source, measured on n samples built with mosaic on and n after
+    close_mosaic() (objects per sample depend on object density, frame size, zoom and fg_crop_prob, so they are
+    measured rather than predicted): objects_per_sample(measure_samples())."""
+    return objects_per_sample(measure_samples(datasets, n, seed))
+
+
+# Reading a relative standard error of objects per sample (heuristics: samples share frames and mosaic partners, which
+# the estimate ignores, so it can be off either way; compare seeds)
+RSE_BANDS = ((0.10, 'stable'), (0.20, 'consider more samples'), (float('inf'), 'check with a larger --measure'))
+
+
+def measurement_stats(objects, frames, source_frames):
+    """Per source and phase: samples, mean objects per sample, standard deviation, relative standard error of the
+    mean (sd / sqrt(n) / mean; None with a zero mean: undefined), unique primary frames, the primary-frame repeat rate
+    (1 - unique / n) and the share of the source's frames covered."""
+    objects = np.asarray(objects, dtype=float)
+    n = len(objects)
+    mean = float(objects.mean()) if n else 0.0
+    sd = float(objects.std(ddof=1)) if n > 1 else 0.0
+    rse = sd / math.sqrt(n) / mean if n and mean > 0 else None
+    unique = len(set(int(f) for f in frames))
+    return {'samples': n, 'mean': mean, 'sd': sd, 'rse': rse,
+            'reading': 'zero mean: undefined' if rse is None else next(r for x, r in RSE_BANDS if rse <= x),
+            'unique_frames': unique, 'repeat_rate': 1 - unique / n if n else 0.0,
+            'coverage': unique / max(source_frames, 1)}
 
 
 def header_frames_per_sample(cfg, files, hyp, img_size):
